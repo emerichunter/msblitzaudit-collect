@@ -1,0 +1,34 @@
+# expected.tsv — statuts attendus après seed-ALL.sql
+# Format : CHECK_ID<TAB>FAMILLE<TAB>STATUS_ATTENDU<TAB>DESCRIPTION
+# STATUS : FAIL = détecté et signalé, WARN = signalé en avertissement, PASS = contrôle OK, ABSENT = famille absente mesurée
+#
+# Généré pour : SQL Server 2022 Developer Edition (conteneur de test)
+# Seed : tests/mssql/seed-ALL.sql
+#
+# CONVENTIONS :
+#   FAIL  = l'anti-pattern est présent et doit être signalé
+#   WARN  = l'anti-pattern est présent mais sévérité MED/LOW (avertissement)
+#   PASS  = pas d'anti-pattern (ce champ n'est pas testé par seed)
+#   ABSENT= famille non disponible sur cette version/édition (mesurée explicitement)
+CHECK_ID	FAMILLE	STATUS_ATTENDU	DESCRIPTION
+SEC-01	security	FAIL	sa activé et non renommé (sys.sql_logins principal_id=1 is_disabled=0)
+SEC-02	security	FAIL	xp_cmdshell activé (sys.configurations value_in_use=1)
+SEC-03	security	WARN	cross db ownership chaining activé globalement
+SEC-04	security	FAIL	TRUSTWORTHY ON sur blitz_bad_db (sys.databases is_trustworthy_on=1)
+SEC-05	security	WARN	Linked server avec login mappé (sys.linked_logins has_login_mapping=1)
+SEC-06	security	WARN	Login SQL sans CHECK_POLICY (blitz_weak_login)
+SEC-07	security	WARN	Aucun audit SQL Server configuré (sys.server_audits vide)
+STAB-01	stability	FAIL	Base blitz_bad_db en SIMPLE sans aucune sauvegarde (msdb.dbo.backupset absent)
+STAB-02	stability	FAIL	page_verify = NONE sur blitz_bad_db (corruption non détectable)
+PERF-01	performance	WARN	MAXDOP = 0 sur instance multi-cœur (sys.configurations)
+PERF-02	performance	WARN	cost threshold for parallelism = 5 (défaut jamais touché)
+PERF-03	performance	WARN	optimize for ad hoc workloads = 0 (plan cache pollué)
+PERF-04	performance	WARN	AUTO_SHRINK ON sur blitz_bad_db
+PERF-05	performance	WARN	AUTO_CLOSE ON sur blitz_bad_db
+PERF-06	performance	WARN	Table heap sans PK (dbo.heap_no_pk)
+PERF-07	performance	WARN	PK clustered sur GUID NEWID() (dbo.guid_clustered)
+PERF-08	performance	WARN	Index jamais lu avec writes (ix_never_read sur dbo.table_with_unused_idx)
+PERF-09	performance	WARN	UDF scalaire T-SQL (dbo.fn_scalar_bad)
+PERF-10	performance	WARN	Index redondant (ix_a est préfixe de ix_a_b sur dbo.table_redundant_idx)
+PERF-11	performance	WARN	Autogrowth en % sur blitz_pct_growth (is_percent_growth=1)
+PERF-12	performance	WARN	tempdb mono-fichier (conteneur neuf = 1 fichier de données)

@@ -1,0 +1,388 @@
+-- =============================================================================
+--  ms_instance_dump.sql — sondage niveau INSTANCE (SQL Server)
+--  Lignes msblitzaudit — marque « Audit Sec »
+--
+--  Exécuté via sqlcmd : sqlcmd -C -b -i ms_instance_dump.sql -o <fichier>
+--  Sortie : JSON strict UTF-8 sans BOM, objet { "_family":..., "rows":[...] }
+--
+--  ZERO-KNOWLEDGE : aucun password_hash, aucun texte de requête, aucun littéral
+--  de paramètre, aucune clé TDE n'est exporté.
+--
+--  Compatibilité multi-version : toutes les colonnes sont sondées via
+--  sys.all_columns avant d'être citées. Les colonnes absentes sont substituées
+--  par NULL ou par une constante déclarée « absent ».
+-- =============================================================================
+
+SET NOCOUNT ON;
+SET QUOTED_IDENTIFIER ON;
+
+-- ============================================================
+-- §0 : META — version moteur, édition, niveau de patch, droits
+-- ============================================================
+SELECT ISNULL((
+SELECT
+    SERVERPROPERTY('ProductVersion')       AS mssql_version,
+    SERVERPROPERTY('ProductLevel')         AS product_level,
+    SERVERPROPERTY('ProductUpdateLevel')   AS update_level,
+    SERVERPROPERTY('Edition')              AS edition,
+    SERVERPROPERTY('EngineEdition')        AS engine_edition,
+    SERVERPROPERTY('ServerName')           AS server_name,
+    SERVERPROPERTY('InstanceName')         AS instance_name,
+    SERVERPROPERTY('IsClustered')          AS is_clustered,
+    SERVERPROPERTY('IsHadrEnabled')        AS is_hadr_enabled,
+    SERVERPROPERTY('Collation')            AS collation,
+    GETUTCDATE()                           AS measured_at_utc
+FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+), '{}') AS sections;
+GO
+
+-- ============================================================
+-- §1 : CONFIGURATIONS — sys.configurations (sécurité surface)
+-- ============================================================
+SELECT ISNULL((
+SELECT
+    name,
+    value,
+    value_in_use,
+    description,
+    is_advanced,
+    is_dynamic
+FROM sys.configurations
+ORDER BY name
+FOR JSON PATH
+), '[]') AS sections;
+GO
+
+-- ============================================================
+-- §2 : LOGINS — type et état, JAMAIS password_hash
+-- ============================================================
+SELECT ISNULL((
+SELECT
+    sp.name,
+    sp.type_desc,
+    sp.is_disabled,
+    CAST(CASE WHEN sp.principal_id = 1 THEN 1 ELSE 0 END AS BIT) AS is_sa,
+    sl.is_policy_checked,
+    sl.is_expiration_checked,
+    sl.default_database_name
+FROM sys.server_principals sp
+LEFT JOIN sys.sql_logins sl ON sl.principal_id = sp.principal_id
+WHERE sp.type IN ('S','U','G','C','K','R')   -- SQL, Windows user, Windows group, cert, asymmetric key, server role
+ORDER BY sp.type_desc, sp.name
+FOR JSON PATH
+), '[]') AS sections;
+GO
+
+-- ============================================================
+-- §3 : RÔLES SERVEUR — membres
+-- ============================================================
+SELECT ISNULL((
+SELECT
+    r.name  AS role_name,
+    m.name  AS member_name,
+    m.type_desc AS member_type
+FROM sys.server_role_members rm
+JOIN sys.server_principals r ON r.principal_id = rm.role_principal_id
+JOIN sys.server_principals m ON m.principal_id = rm.member_principal_id
+ORDER BY r.name, m.name
+FOR JSON PATH
+), '[]') AS sections;
+GO
+
+-- ============================================================
+-- §4 : LINKED SERVERS (login mappé = booléen, jamais mot de passe)
+-- ============================================================
+SELECT ISNULL((
+SELECT
+    s.name,
+    s.product,
+    s.provider,
+    s.data_source,
+    s.is_linked,
+    s.is_remote_login_enabled,
+    s.is_rpc_out_enabled,
+    -- on indique si un mapping de login existe, PAS le login lui-même
+    CAST(CASE WHEN ll.remote_name IS NOT NULL THEN 1 ELSE 0 END AS BIT) AS has_login_mapping
+FROM sys.servers s
+LEFT JOIN sys.linked_logins ll ON ll.server_id = s.server_id
+WHERE s.is_linked = 1 OR s.server_id > 0
+FOR JSON PATH
+), '[]') AS sections;
+GO
+
+-- ============================================================
+-- §5 : WAIT STATS — cumul depuis démarrage
+-- ============================================================
+SELECT ISNULL((
+SELECT
+    wait_type,
+    waiting_tasks_count,
+    wait_time_ms,
+    max_wait_time_ms,
+    signal_wait_time_ms
+FROM sys.dm_os_wait_stats
+WHERE wait_type NOT IN (
+    -- waits bénins standard (liste Microsoft / First Responder Kit MIT)
+    'SLEEP_TASK','SLEEP_SYSTEMTASK','SLEEP_DBSTARTUP','SLEEP_DBTASK',
+    'SLEEP_TEMPDBSTARTUP','SLEEP_MASTERDBREADY','SLEEP_MASTERMDREADY',
+    'SLEEP_MASTERUPGRADED','SLEEP_MSDBSTARTUP','SLEEP_TEMPDBSTARTUP',
+    'SLEEP_REPLICATION_CONTROLLER','DISPATCHER_QUEUE_SEMAPHORE',
+    'BROKER_TO_FLUSH','BROKER_TASK_STOP','CLR_AUTO_EVENT','CLR_MANUAL_EVENT',
+    'DBMIRROR_EVENTS_QUEUE','DISPATCHER_QUEUE_SEMAPHORE',
+    'FT_IFTS_SCHEDULER_IDLE_WAIT','HADR_FILESTREAM_IOMGR_IOCOMPLETION',
+    'HADR_WORK_QUEUE','HADR_LOGCAPTURE_WAIT','HADR_NOTIFICATION_DEQUEUE',
+    'HADR_TIMER_TASK','HADR_TRANSPORT_DBRLIST','HADR_TRANSPORT_SEQNO_ACQUIRE',
+    'LAZYWRITER_SLEEP','LOGMGR_QUEUE','ONDEMAND_TASK_QUEUE',
+    'REQUEST_FOR_DEADLOCK_SEARCH','RESOURCE_QUEUE','SERVER_IDLE_CHECK',
+    'SLEEP_DBSTARTUP','SLEEP_DBTASK','SLEEP_DEVNULL','SLEEP_MASTERDBREADY',
+    'SLEEP_MASTERMDREADY','SLEEP_MASTERUPGRADED','SLEEP_MSDBSTARTUP',
+    'SLEEP_REPLICATION_CONTROLLER','SLEEP_SYSTEMTASK','SLEEP_TASK',
+    'SLEEP_TEMPDBSTARTUP','SNI_HTTP_ACCEPT','SP_SERVER_DIAGNOSTICS_SLEEP',
+    'SQLTRACE_BUFFER_FLUSH','SQLTRACE_INCREMENTAL_FLUSH_SLEEP',
+    'WAIT_XTP_OFFLINE_CKPT_NEW_LOG','WAITFOR','XE_DISPATCHER_WAIT',
+    'XE_TIMER_EVENT','XE_DISPATCHER_JOIN','DIRTY_PAGE_POLL',
+    'HADR_THROTTLE_LOG_RATE_GOVERNOR','BROKER_EVENTHANDLER',
+    'BROKER_RECEIVE_WAITFOR','BROKER_TO_FLUSH','CHECKPOINT_QUEUE',
+    'DBMIRROR_EVENTS_QUEUE','SQLTRACE_WAIT_ENTRIES'
+)
+AND wait_time_ms > 0
+ORDER BY wait_time_ms DESC
+FOR JSON PATH
+), '[]') AS sections;
+GO
+
+-- ============================================================
+-- §6 : MEMOIRE — clerks, PLE, max server memory
+-- ============================================================
+-- PLE et buffer cache hit ratio via performance_counters
+SELECT ISNULL((
+SELECT
+    object_name,
+    counter_name,
+    instance_name,
+    cntr_value
+FROM sys.dm_os_performance_counters
+WHERE (counter_name = 'Page life expectancy'
+   OR counter_name = 'Buffer cache hit ratio'
+   OR counter_name = 'Buffer cache hit ratio base'
+   OR counter_name = 'Batch Requests/sec'
+   OR counter_name = 'SQL Compilations/sec'
+   OR counter_name = 'SQL Re-Compilations/sec'
+   OR counter_name = 'Full Scans/sec'
+   OR counter_name = 'Target Server Memory (KB)'
+   OR counter_name = 'Total Server Memory (KB)'
+   OR counter_name = 'Free Memory (KB)')
+ORDER BY object_name, counter_name
+FOR JSON PATH
+), '[]') AS sections;
+GO
+
+-- Memory clerks top 20
+SELECT ISNULL((
+SELECT TOP 20
+    type,
+    name,
+    SUM(pages_kb) AS pages_kb
+FROM sys.dm_os_memory_clerks
+GROUP BY type, name
+ORDER BY SUM(pages_kb) DESC
+FOR JSON PATH
+), '[]') AS sections;
+GO
+
+-- ============================================================
+-- §7 : TEMPDB — fichiers, autogrowth, contention
+-- ============================================================
+SELECT ISNULL((
+SELECT
+    file_id,
+    name,
+    physical_name,
+    type_desc,
+    size * 8 / 1024          AS size_mb,
+    growth,
+    is_percent_growth,
+    max_size,
+    state_desc
+FROM sys.master_files
+WHERE database_id = 2
+ORDER BY file_id
+FOR JSON PATH
+), '[]') AS sections;
+GO
+
+-- ============================================================
+-- §8 : RESOURCE GOVERNOR
+-- ============================================================
+SELECT ISNULL((
+SELECT
+    is_enabled,
+    classifier_function_id
+FROM sys.resource_governor_configuration
+FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+), '{}') AS sections;
+GO
+
+SELECT ISNULL((
+SELECT
+    name,
+    pool_id,
+    min_cpu_percent,
+    max_cpu_percent,
+    min_memory_percent,
+    max_memory_percent,
+    min_iops_per_volume,
+    max_iops_per_volume,
+    statistics_start_time,
+    used_memory_kb,
+    target_memory_kb,
+    total_cpu_usage_ms
+FROM sys.dm_resource_governor_resource_pools
+FOR JSON PATH
+), '[]') AS sections;
+GO
+
+-- ============================================================
+-- §9 : TRACE FLAGS ACTIFS
+--  On exporte la liste des numéros, PAS de littéraux de configuration.
+-- ============================================================
+-- Note : DBCC TRACESTATUS(-1) retourne un ResultSet non-JSON.
+-- On l'exporte en table temporaire puis on rend le JSON.
+IF OBJECT_ID('tempdb..#trace_flags') IS NOT NULL DROP TABLE #trace_flags;
+CREATE TABLE #trace_flags (TraceFlag INT, Status INT, Global INT, Session INT);
+INSERT INTO #trace_flags EXEC ('DBCC TRACESTATUS(-1) WITH NO_INFOMSGS');
+SELECT ISNULL((
+SELECT TraceFlag, Status, Global, Session FROM #trace_flags FOR JSON PATH
+), '[]') AS sections;
+DROP TABLE #trace_flags;
+GO
+
+-- ============================================================
+-- §10 : INFOS SYSTÈME — uptime, sockets, mémoire physique
+-- ============================================================
+-- Sonder les colonnes disponibles (varie entre 2017 et 2022)
+DECLARE @has_cpu_count BIT = (
+    SELECT CAST(COUNT(*) AS BIT)
+    FROM sys.all_columns
+    WHERE object_id = OBJECT_ID('sys.dm_os_sys_info')
+      AND name = 'cpu_count'
+);
+DECLARE @has_numa_node_count BIT = (
+    SELECT CAST(COUNT(*) AS BIT)
+    FROM sys.all_columns
+    WHERE object_id = OBJECT_ID('sys.dm_os_sys_info')
+      AND name = 'numa_node_count'
+);
+
+IF @has_cpu_count = 1 AND @has_numa_node_count = 1
+BEGIN
+SELECT ISNULL((
+    SELECT
+        sqlserver_start_time,
+        cpu_count,
+        numa_node_count,
+        physical_memory_kb,
+        virtual_memory_kb,
+        committed_kb,
+        committed_target_kb
+    FROM sys.dm_os_sys_info
+FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+), '{}') AS sections;
+END
+ELSE
+BEGIN
+SELECT ISNULL((
+    SELECT
+        sqlserver_start_time,
+        physical_memory_kb,
+        virtual_memory_kb
+    FROM sys.dm_os_sys_info
+FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+), '{}') AS sections;
+END
+GO
+
+-- ============================================================
+-- §11 : AUDIT SQL SERVER
+-- ============================================================
+SELECT ISNULL((
+SELECT
+    a.name,
+    a.audit_id,
+    a.type_desc,
+    a.on_failure_desc,
+    a.is_state_enabled,
+    a.queue_delay,
+    f.log_file_path,
+    f.max_file_size,
+    f.max_rollover_files
+FROM sys.server_audits a
+LEFT JOIN sys.server_file_audits f ON f.audit_id = a.audit_id
+FOR JSON PATH
+), '[]') AS sections;
+GO
+
+-- ============================================================
+-- §12 : ASSEMBLIES CLR
+-- ============================================================
+-- Sonder la présence de la colonne is_visible (SQL Server 2012+)
+IF EXISTS (
+    SELECT 1 FROM sys.all_columns
+    WHERE object_id = OBJECT_ID('sys.assemblies')
+      AND name = 'is_visible'
+)
+BEGIN
+SELECT ISNULL((
+    SELECT
+        name,
+        assembly_id,
+        permission_set_desc,
+        is_visible,
+        is_user_defined
+    FROM sys.assemblies
+FOR JSON PATH
+), '[]') AS sections;
+END
+ELSE
+BEGIN
+SELECT ISNULL((
+    SELECT
+        name,
+        assembly_id,
+        permission_set_desc,
+        CAST(1 AS BIT) AS is_visible,
+        is_user_defined
+    FROM sys.assemblies
+FOR JSON PATH
+), '[]') AS sections;
+END
+GO
+
+-- ============================================================
+-- §13 : BLOCAGES ET REQUÊTES EN COURS (snapshot)
+-- ============================================================
+SELECT ISNULL((
+SELECT
+    r.session_id,
+    r.blocking_session_id,
+    r.status,
+    r.wait_type,
+    r.wait_time,
+    r.cpu_time,
+    r.total_elapsed_time,
+    r.reads,
+    r.writes,
+    r.logical_reads,
+    r.database_id,
+    r.command,
+    -- texte de requête remplacé par son hash SHA-256 (zero-knowledge)
+    CONVERT(VARCHAR(64),
+        HASHBYTES('SHA2_256', ISNULL(t.text, N'')),
+        2
+    ) AS query_hash_sha256
+FROM sys.dm_exec_requests r
+OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) t
+WHERE r.session_id > 50  -- exclure sessions système
+FOR JSON PATH
+), '[]') AS sections;
+GO

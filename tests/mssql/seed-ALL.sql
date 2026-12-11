@@ -1,0 +1,266 @@
+-- =============================================================================
+--  tests/mssql/seed-ALL.sql — serveur « volontairement mauvais »
+--  Lignes msblitzaudit — marque « Audit Sec »
+--
+--  Plante UNE faiblesse par famille des §4/§5 du plan MSBLITZ.
+--  IDEMPOTENT : peut être exécuté plusieurs fois sur le même serveur.
+--
+--  Exécuter en sa (Developer Edition / conteneur de test).
+--  NE JAMAIS exécuter sur une instance de production.
+-- =============================================================================
+
+USE master;
+GO
+
+-- =============================================================================
+-- SECTION 1 : CONFIGURATION INSTANCE — anti-patterns globaux
+-- =============================================================================
+
+-- [SEC-01] sa activé et non renommé
+ALTER LOGIN sa ENABLE;
+GO
+
+-- [SEC-02] xp_cmdshell activé
+EXEC sp_configure 'show advanced options', 1; RECONFIGURE;
+EXEC sp_configure 'xp_cmdshell', 1;          RECONFIGURE;
+GO
+
+-- [PERF-01] MAXDOP = 0 (défaut jamais touché → parallélisme non maîtrisé)
+EXEC sp_configure 'max degree of parallelism', 0; RECONFIGURE;
+GO
+
+-- [PERF-02] cost threshold for parallelism = 5 (défaut → parallélisme trivial)
+EXEC sp_configure 'cost threshold for parallelism', 5; RECONFIGURE;
+GO
+
+-- [PERF-03] optimize for ad hoc workloads = 0 (défaut → cache pollué de plans singleton)
+EXEC sp_configure 'optimize for ad hoc workloads', 0; RECONFIGURE;
+GO
+
+-- [SEC-03] cross db ownership chaining activé globalement
+EXEC sp_configure 'cross db ownership chaining', 1; RECONFIGURE;
+GO
+
+-- =============================================================================
+-- SECTION 2 : BASE DE TEST « blitz_bad_db »
+-- =============================================================================
+
+IF DB_ID('blitz_bad_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE blitz_bad_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE blitz_bad_db;
+END
+GO
+
+CREATE DATABASE blitz_bad_db;
+GO
+
+-- [STAB-01] Mode de récupération SIMPLE sans sauvegarde → PITR impossible
+ALTER DATABASE blitz_bad_db SET RECOVERY SIMPLE;
+GO
+
+-- [PERF-04] AUTO_SHRINK ON → re-fragmentation immédiate
+ALTER DATABASE blitz_bad_db SET AUTO_SHRINK ON;
+GO
+
+-- [SEC-04] TRUSTWORTHY ON → chemin d'escalade de privilèges
+ALTER DATABASE blitz_bad_db SET TRUSTWORTHY ON;
+GO
+
+-- [STAB-02] page_verify = NONE → corruption non détectable
+ALTER DATABASE blitz_bad_db SET PAGE_VERIFY NONE;
+GO
+
+-- [PERF-05] AUTO_CLOSE ON → latence à chaque connexion
+ALTER DATABASE blitz_bad_db SET AUTO_CLOSE ON;
+GO
+
+USE blitz_bad_db;
+GO
+
+-- =============================================================================
+-- SECTION 3 : OBJETS — anti-patterns de schéma
+-- =============================================================================
+
+-- [PERF-06] Table HEAP sans PK (pas d'index clustered)
+IF OBJECT_ID('dbo.heap_no_pk') IS NOT NULL DROP TABLE dbo.heap_no_pk;
+CREATE TABLE dbo.heap_no_pk (
+    id      INT,
+    payload NVARCHAR(255)
+);
+GO
+
+-- Insérer quelques lignes pour que les stats ne soient pas vides
+INSERT INTO dbo.heap_no_pk SELECT TOP 1000 ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), N'valeur_test'
+FROM sys.all_columns;
+GO
+
+-- [PERF-07] GUID clustered → fragmentation massive sur insert
+IF OBJECT_ID('dbo.guid_clustered') IS NOT NULL DROP TABLE dbo.guid_clustered;
+CREATE TABLE dbo.guid_clustered (
+    id      UNIQUEIDENTIFIER NOT NULL DEFAULT NEWID(),   -- NEWID() = GUID aléatoire, pire cas
+    payload NVARCHAR(255),
+    CONSTRAINT pk_guid_clustered PRIMARY KEY CLUSTERED (id)
+);
+GO
+
+INSERT INTO dbo.guid_clustered (payload) SELECT TOP 500 N'fragmentation_test'
+FROM sys.all_columns;
+GO
+
+-- [PERF-08] Index non clustered jamais lu (write-only)
+IF OBJECT_ID('dbo.table_with_unused_idx') IS NOT NULL DROP TABLE dbo.table_with_unused_idx;
+CREATE TABLE dbo.table_with_unused_idx (
+    id      INT IDENTITY(1,1) PRIMARY KEY CLUSTERED,
+    col_a   NVARCHAR(100),
+    col_b   INT
+);
+GO
+
+CREATE NONCLUSTERED INDEX ix_never_read ON dbo.table_with_unused_idx (col_a);
+GO
+
+-- Insérer des données pour générer des user_updates mais jamais de seeks
+INSERT INTO dbo.table_with_unused_idx (col_a, col_b) SELECT TOP 200 N'unused', 0
+FROM sys.all_columns;
+GO
+
+-- [PERF-09] UDF scalaire T-SQL (exécution ligne-à-ligne, pré-SQL 2019 inlining)
+IF OBJECT_ID('dbo.fn_scalar_bad') IS NOT NULL DROP FUNCTION dbo.fn_scalar_bad;
+GO
+CREATE FUNCTION dbo.fn_scalar_bad (@val INT)
+RETURNS INT
+AS
+BEGIN
+    RETURN @val * 2;
+END
+GO
+
+-- [PERF-10] Index redondant (doublon de préfixe)
+IF OBJECT_ID('dbo.table_redundant_idx') IS NOT NULL DROP TABLE dbo.table_redundant_idx;
+CREATE TABLE dbo.table_redundant_idx (
+    id    INT IDENTITY(1,1) PRIMARY KEY CLUSTERED,
+    col_a INT,
+    col_b INT,
+    col_c INT
+);
+GO
+
+CREATE NONCLUSTERED INDEX ix_a      ON dbo.table_redundant_idx (col_a);
+CREATE NONCLUSTERED INDEX ix_a_b    ON dbo.table_redundant_idx (col_a, col_b);  -- ix_a est redondant
+CREATE NONCLUSTERED INDEX ix_a_b_c  ON dbo.table_redundant_idx (col_a, col_b, col_c);
+GO
+
+USE master;
+GO
+
+-- =============================================================================
+-- SECTION 4 : TEMPDB — mono-fichier (si SQL Server tourne avec 1 seul fichier)
+-- =============================================================================
+-- Note : on ne peut pas réduire le nombre de fichiers tempdb, mais on peut
+-- constater l'état. Le seed documente l'anti-pattern via la requête de vérification.
+-- Le conteneur de test démarre avec 1 fichier (défaut) : c'est le cas à tester.
+
+-- [PERF-11] Autogrowth en % sur une base (via master_files indirect)
+-- On crée une base avec autogrowth en %
+IF DB_ID('blitz_pct_growth') IS NOT NULL
+BEGIN
+    ALTER DATABASE blitz_pct_growth SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE blitz_pct_growth;
+END
+GO
+CREATE DATABASE blitz_pct_growth;
+GO
+-- Modifier le fichier de données pour autogrowth en %
+ALTER DATABASE blitz_pct_growth
+    MODIFY FILE (NAME = blitz_pct_growth, FILEGROWTH = 10%);
+GO
+
+-- =============================================================================
+-- SECTION 5 : LINKED SERVER factice
+-- =============================================================================
+
+-- [SEC-05] Linked server avec login mappé (surface d'attaque RPC)
+IF EXISTS (SELECT 1 FROM sys.servers WHERE name = 'blitz_bad_linked_srv')
+    EXEC sp_dropserver 'blitz_bad_linked_srv', 'droplogins';
+GO
+
+EXEC sp_addlinkedserver
+    @server     = N'blitz_bad_linked_srv',
+    @srvproduct = N'SQL Server',
+    @provider   = N'SQLNCLI',
+    @datasrc    = N'127.0.0.1\SQLEXPRESS_FAKE';
+GO
+
+EXEC sp_addlinkedsrvlogin
+    @rmtsrvname  = N'blitz_bad_linked_srv',
+    @useself     = N'FALSE',
+    @locallogin  = NULL,
+    @rmtuser     = N'sa',
+    @rmtpassword = N'FakeP@ss';  -- mot de passe factice, instance n'existe pas
+GO
+
+-- RPC out activé
+EXEC sp_serveroption 'blitz_bad_linked_srv', 'rpc out', 'true';
+GO
+
+-- =============================================================================
+-- SECTION 6 : POLITIQUE DE MOT DE PASSE — login SQL sans CHECK_POLICY
+-- =============================================================================
+
+IF EXISTS (SELECT 1 FROM sys.sql_logins WHERE name = 'blitz_weak_login')
+    DROP LOGIN blitz_weak_login;
+GO
+
+CREATE LOGIN blitz_weak_login
+    WITH PASSWORD = 'weak',
+         CHECK_POLICY  = OFF,
+         CHECK_EXPIRATION = OFF;
+GO
+
+-- =============================================================================
+-- SECTION 7 : ABSENCE D'AUDIT
+-- =============================================================================
+-- Aucune session d'audit n'est créée → sys.server_audits est vide.
+-- (C'est l'état par défaut d'un conteneur neuf — le seed ne fait rien ici,
+--  la détection doit constater l'absence.)
+
+-- =============================================================================
+-- SECTION 8 : Query Store désactivé sur blitz_bad_db
+-- =============================================================================
+-- blitz_bad_db est en SQL SIMPLE / 2022 : Query Store peut être désactivé
+USE blitz_bad_db;
+GO
+IF EXISTS (SELECT 1 FROM sys.objects WHERE name = 'database_query_store_options')
+BEGIN
+    ALTER DATABASE blitz_bad_db SET QUERY_STORE = OFF;
+END
+GO
+
+USE master;
+GO
+
+-- =============================================================================
+-- FIN DU SEED
+-- Résumé des faiblesses plantées :
+--   SEC-01 : sa activé
+--   SEC-02 : xp_cmdshell ON
+--   SEC-03 : cross db ownership chaining ON
+--   SEC-04 : TRUSTWORTHY ON sur blitz_bad_db
+--   SEC-05 : Linked server avec login mappé
+--   STAB-01 : SIMPLE sans sauvegarde (blitz_bad_db)
+--   STAB-02 : page_verify NONE (blitz_bad_db)
+--   PERF-01 : MAXDOP = 0
+--   PERF-02 : cost threshold = 5
+--   PERF-03 : optimize for ad hoc = 0
+--   PERF-04 : AUTO_SHRINK ON (blitz_bad_db)
+--   PERF-05 : AUTO_CLOSE ON (blitz_bad_db)
+--   PERF-06 : heap sans PK (heap_no_pk)
+--   PERF-07 : GUID clustered (guid_clustered)
+--   PERF-08 : index jamais lu (ix_never_read)
+--   PERF-09 : UDF scalaire (fn_scalar_bad)
+--   PERF-10 : index redondant (ix_a masqué par ix_a_b)
+--   PERF-11 : autogrowth en % (blitz_pct_growth)
+-- =============================================================================
+PRINT 'seed-ALL.sql terminé — 18 faiblesses plantées';
+GO

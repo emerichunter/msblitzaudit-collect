@@ -1,0 +1,6 @@
+ms_collect.sh
+ms_collect.ps1
+sql/ms_instance_dump.sql
+sql/ms_catalog_dump.sql
+sql/ms_stat_dump.sql
+docs/collection-guide.md
