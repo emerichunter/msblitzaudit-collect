@@ -12,7 +12,7 @@
 #   ABSENT= famille non disponible sur cette version/édition (mesurée explicitement)
 CHECK_ID	FAMILLE	STATUS_ATTENDU	DESCRIPTION
 SEC-01	security	FAIL	sa activé et non renommé (sys.sql_logins principal_id=1 is_disabled=0)
-SEC-02	security	FAIL	xp_cmdshell activé (sys.configurations value_in_use=1)
+SEC-02	security	NA	xp_cmdshell non supporté sous Linux (Msg 15392) — non applicable
 SEC-03	security	WARN	cross db ownership chaining activé globalement
 SEC-04	security	FAIL	TRUSTWORTHY ON sur blitz_bad_db (sys.databases is_trustworthy_on=1)
 SEC-05	security	WARN	Linked server avec login mappé (sys.linked_logins has_login_mapping=1)
@@ -31,4 +31,4 @@ PERF-08	performance	WARN	Index jamais lu avec writes (ix_never_read sur dbo.tabl
 PERF-09	performance	WARN	UDF scalaire T-SQL (dbo.fn_scalar_bad)
 PERF-10	performance	WARN	Index redondant (ix_a est préfixe de ix_a_b sur dbo.table_redundant_idx)
 PERF-11	performance	WARN	Autogrowth en % sur blitz_pct_growth (is_percent_growth=1)
-PERF-12	performance	WARN	tempdb mono-fichier (conteneur neuf = 1 fichier de données)
+PERF-12	performance	NA	tempdb mono-fichier — conteneur Linux mono-instance : tempdb 2 fichiers, non représentatif

@@ -20,9 +20,17 @@ GO
 ALTER LOGIN sa ENABLE;
 GO
 
--- [SEC-02] xp_cmdshell activé
+-- [SEC-02] xp_cmdshell activé (si la plateforme le supporte)
+-- SQL Server sous Linux refuse cette option (Msg 15392) : on tolère l'échec
+-- pour que le seed reste réexécutable ; le contrôle SEC-02 est alors NA.
 EXEC sp_configure 'show advanced options', 1; RECONFIGURE;
-EXEC sp_configure 'xp_cmdshell', 1;          RECONFIGURE;
+GO
+BEGIN TRY
+    EXEC sp_configure 'xp_cmdshell', 1; RECONFIGURE;
+END TRY
+BEGIN CATCH
+    PRINT 'xp_cmdshell non supporté sur cette plateforme (SQL Server Linux) — SEC-02 NA';
+END CATCH
 GO
 
 -- [PERF-01] MAXDOP = 0 (défaut jamais touché → parallélisme non maîtrisé)
@@ -108,23 +116,6 @@ INSERT INTO dbo.guid_clustered (payload) SELECT TOP 500 N'fragmentation_test'
 FROM sys.all_columns;
 GO
 
--- [PERF-08] Index non clustered jamais lu (write-only)
-IF OBJECT_ID('dbo.table_with_unused_idx') IS NOT NULL DROP TABLE dbo.table_with_unused_idx;
-CREATE TABLE dbo.table_with_unused_idx (
-    id      INT IDENTITY(1,1) PRIMARY KEY CLUSTERED,
-    col_a   NVARCHAR(100),
-    col_b   INT
-);
-GO
-
-CREATE NONCLUSTERED INDEX ix_never_read ON dbo.table_with_unused_idx (col_a);
-GO
-
--- Insérer des données pour générer des user_updates mais jamais de seeks
-INSERT INTO dbo.table_with_unused_idx (col_a, col_b) SELECT TOP 200 N'unused', 0
-FROM sys.all_columns;
-GO
-
 -- [PERF-09] UDF scalaire T-SQL (exécution ligne-à-ligne, pré-SQL 2019 inlining)
 IF OBJECT_ID('dbo.fn_scalar_bad') IS NOT NULL DROP FUNCTION dbo.fn_scalar_bad;
 GO
@@ -176,6 +167,39 @@ ALTER DATABASE blitz_pct_growth
     MODIFY FILE (NAME = blitz_pct_growth, FILEGROWTH = 10%);
 GO
 
+-- [PERF-08] Index non clustered jamais lu (write-only)
+-- Mesuré : blitz_bad_db a AUTO_CLOSE ON (PERF-05), qui ferme la base et remet
+-- à zéro sys.dm_db_index_usage_stats entre la fin du seed et la collecte.
+-- On place donc la sonde write-only dans blitz_pct_growth (AUTO_CLOSE OFF),
+-- où les écritures restent observables. Il faut toucher la colonne indexée
+-- col_a : mettre à jour col_b (non indexée) n'incrémente PAS ix_never_read.
+USE blitz_pct_growth;
+GO
+IF OBJECT_ID('dbo.table_with_unused_idx') IS NOT NULL DROP TABLE dbo.table_with_unused_idx;
+CREATE TABLE dbo.table_with_unused_idx (
+    id      INT IDENTITY(1,1) PRIMARY KEY CLUSTERED,
+    col_a   NVARCHAR(100),
+    col_b   INT
+);
+GO
+
+CREATE NONCLUSTERED INDEX ix_never_read ON dbo.table_with_unused_idx (col_a);
+GO
+
+INSERT INTO dbo.table_with_unused_idx (col_a, col_b) SELECT TOP 200 N'unused', 0
+FROM sys.all_columns;
+GO
+
+DECLARE @i INT = 0;
+WHILE @i < 50
+BEGIN
+    UPDATE dbo.table_with_unused_idx SET col_a = LEFT(col_a + N'x', 100);
+    SET @i = @i + 1;
+END
+GO
+USE master;
+GO
+
 -- =============================================================================
 -- SECTION 5 : LINKED SERVER factice
 -- =============================================================================
@@ -185,11 +209,14 @@ IF EXISTS (SELECT 1 FROM sys.servers WHERE name = 'blitz_bad_linked_srv')
     EXEC sp_dropserver 'blitz_bad_linked_srv', 'droplogins';
 GO
 
+-- Loopback réel vers la même instance. MSOLEDBSQL est le provider disponible
+-- sur SQL Server Linux (SQLNCLI ne l'est pas) ; le mapping de login suffit à
+-- faire apparaître has_login_mapping=1 dans sys.linked_logins.
 EXEC sp_addlinkedserver
     @server     = N'blitz_bad_linked_srv',
-    @srvproduct = N'SQL Server',
-    @provider   = N'SQLNCLI',
-    @datasrc    = N'127.0.0.1\SQLEXPRESS_FAKE';
+    @srvproduct = N'',
+    @provider   = N'MSOLEDBSQL',
+    @datasrc    = N'127.0.0.1';
 GO
 
 EXEC sp_addlinkedsrvlogin
@@ -257,7 +284,7 @@ GO
 --   PERF-05 : AUTO_CLOSE ON (blitz_bad_db)
 --   PERF-06 : heap sans PK (heap_no_pk)
 --   PERF-07 : GUID clustered (guid_clustered)
---   PERF-08 : index jamais lu (ix_never_read)
+--   PERF-08 : index jamais lu (ix_never_read, blitz_pct_growth)
 --   PERF-09 : UDF scalaire (fn_scalar_bad)
 --   PERF-10 : index redondant (ix_a masqué par ix_a_b)
 --   PERF-11 : autogrowth en % (blitz_pct_growth)

@@ -492,7 +492,13 @@ def main(argv=None):
         print(f"  Expected: {args.expected}")
         print()
 
-    for check_id, _famille, _status, description in controls:
+    for check_id, _famille, status, description in controls:
+        if status == "NA":
+            skipped += 1
+            if not args.quiet:
+                print(f"  SKIP  {check_id} : {description} — NA (non applicable)")
+            continue
+
         check = CHECKS.get(check_id)
         if check is None:
             skipped += 1
