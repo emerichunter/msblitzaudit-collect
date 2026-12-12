@@ -205,30 +205,73 @@ GO
 -- =============================================================================
 
 -- [SEC-05] Linked server avec login mappé (surface d'attaque RPC)
+-- Section indépendante : tout échec est capturé, aucune section suivante n'est
+-- coupée. Loopback réel vers la même instance ; le mapping de login suffit à
+-- faire apparaître has_login_mapping=1 dans sys.linked_logins.
 IF EXISTS (SELECT 1 FROM sys.servers WHERE name = 'blitz_bad_linked_srv')
     EXEC sp_dropserver 'blitz_bad_linked_srv', 'droplogins';
 GO
 
--- Loopback réel vers la même instance. MSOLEDBSQL est le provider disponible
--- sur SQL Server Linux (SQLNCLI ne l'est pas) ; le mapping de login suffit à
--- faire apparaître has_login_mapping=1 dans sys.linked_logins.
-EXEC sp_addlinkedserver
-    @server     = N'blitz_bad_linked_srv',
-    @srvproduct = N'',
-    @provider   = N'MSOLEDBSQL',
-    @datasrc    = N'127.0.0.1';
-GO
+DECLARE @linked_created BIT = 0;
+-- Provider SQL Server réellement disponible selon la version :
+--   SQL 2019+ : MSOLEDBSQL ; SQL 2017 Linux : SQLNCLI (sqlncli11.dll).
+DECLARE @provider SYSNAME =
+    CASE WHEN CAST(SERVERPROPERTY('ProductMajorVersion') AS INT) >= 15
+         THEN N'MSOLEDBSQL'
+         ELSE N'SQLNCLI' END;
 
-EXEC sp_addlinkedsrvlogin
-    @rmtsrvname  = N'blitz_bad_linked_srv',
-    @useself     = N'FALSE',
-    @locallogin  = NULL,
-    @rmtuser     = N'sa',
-    @rmtpassword = N'FakeP@ss';  -- mot de passe factice, instance n'existe pas
-GO
+IF @provider IS NOT NULL
+BEGIN
+    BEGIN TRY
+        EXEC sp_addlinkedserver
+            @server     = N'blitz_bad_linked_srv',
+            @srvproduct = N'',
+            @provider   = @provider,
+            @datasrc    = N'127.0.0.1';
+    END TRY
+    BEGIN CATCH
+        PRINT 'sp_addlinkedserver (' + @provider + ') ignoré : ' + ERROR_MESSAGE();
+    END CATCH
+    IF EXISTS (SELECT 1 FROM sys.servers WHERE name = 'blitz_bad_linked_srv')
+        SET @linked_created = 1;
+END
 
--- RPC out activé
-EXEC sp_serveroption 'blitz_bad_linked_srv', 'rpc out', 'true';
+-- Repli explicite si le provider préféré n'a rien créé (édition/version).
+IF @linked_created = 0 AND @provider <> N'SQLNCLI'
+BEGIN
+    BEGIN TRY
+        EXEC sp_addlinkedserver
+            @server     = N'blitz_bad_linked_srv',
+            @srvproduct = N'',
+            @provider   = N'SQLNCLI',
+            @datasrc    = N'127.0.0.1';
+    END TRY
+    BEGIN CATCH
+        PRINT 'sp_addlinkedserver (SQLNCLI) ignoré : ' + ERROR_MESSAGE();
+    END CATCH
+    IF EXISTS (SELECT 1 FROM sys.servers WHERE name = 'blitz_bad_linked_srv')
+        SET @linked_created = 1;
+END
+
+IF @linked_created = 1
+BEGIN
+    BEGIN TRY
+        EXEC sp_addlinkedsrvlogin
+            @rmtsrvname  = N'blitz_bad_linked_srv',
+            @useself     = N'FALSE',
+            @locallogin  = NULL,
+            @rmtuser     = N'sa',
+            @rmtpassword = N'FakeP@ss';  -- mot de passe factice, instance inexistante
+        EXEC sp_serveroption 'blitz_bad_linked_srv', 'rpc out', 'true';
+    END TRY
+    BEGIN CATCH
+        PRINT 'mapping linked server ignoré : ' + ERROR_MESSAGE();
+    END CATCH
+END
+ELSE
+BEGIN
+    PRINT 'aucun provider SQL Server disponible — linked server ignoré (SEC-05 non planté)';
+END
 GO
 
 -- =============================================================================

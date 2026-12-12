@@ -136,13 +136,29 @@ GO
 -- ============================================================
 -- §4 : STATISTIQUES — props et paramétrage auto_update
 -- ============================================================
--- Sonder dm_db_stats_properties disponible (SQL 2008R2 SP2+)
+-- Sonder dm_db_stats_properties (SQL 2008R2 SP2+) ET la colonne
+-- has_persisted_sample (SQL 2019+) : jamais citée en dur, sinon la section
+-- échoue sur SQL 2017 et décale toutes les sections suivantes.
+DECLARE @has_persisted_sample BIT =
+    CASE WHEN EXISTS (
+        SELECT 1 FROM sys.all_columns
+        WHERE object_id = OBJECT_ID('sys.stats')
+          AND name = 'has_persisted_sample'
+    ) THEN 1 ELSE 0 END;
+
+-- Le champ reste dans le contrat JSON : NULL mesuré quand la colonne manque.
+DECLARE @persisted_expr NVARCHAR(128) =
+    CASE WHEN @has_persisted_sample = 1
+         THEN N's.has_persisted_sample'
+         ELSE N'CAST(NULL AS BIT)' END;
+
 IF EXISTS (
     SELECT 1 FROM sys.objects
     WHERE object_id = OBJECT_ID('sys.dm_db_stats_properties')
       AND type = 'IF'
 )
 BEGIN
+    DECLARE @stats_sql NVARCHAR(MAX) = N'
 SELECT ISNULL((
     SELECT
         s.object_id,
@@ -151,7 +167,7 @@ SELECT ISNULL((
         s.name  AS stats_name,
         s.stats_id,
         s.auto_created,
-        s.has_persisted_sample,
+        ' + @persisted_expr + N' AS has_persisted_sample,
         sp.last_updated,
         sp.rows,
         sp.rows_sampled,
@@ -163,10 +179,12 @@ SELECT ISNULL((
     OUTER APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) sp
     ORDER BY sc.name, t.name, s.name
 FOR JSON PATH
-), '[]') AS sections;
+), ''[]'') AS sections;';
+    EXEC sys.sp_executesql @stats_sql;
 END
 ELSE
 BEGIN
+    DECLARE @stats_sql_ng NVARCHAR(MAX) = N'
 SELECT ISNULL((
     SELECT
         s.object_id,
@@ -175,16 +193,18 @@ SELECT ISNULL((
         s.name  AS stats_name,
         s.stats_id,
         s.auto_created,
+        ' + @persisted_expr + N' AS has_persisted_sample,
         CAST(NULL AS DATETIME2) AS last_updated,
         CAST(NULL AS BIGINT)    AS rows,
         CAST(NULL AS BIGINT)    AS modification_counter,
-        'dm_db_stats_properties_absent' AS _note
+        ''dm_db_stats_properties_absent'' AS _note
     FROM sys.stats s
     JOIN sys.tables t  ON t.object_id = s.object_id
     JOIN sys.schemas sc ON sc.schema_id = t.schema_id
     ORDER BY sc.name, t.name, s.name
 FOR JSON PATH
-), '[]') AS sections;
+), ''[]'') AS sections;';
+    EXEC sys.sp_executesql @stats_sql_ng;
 END
 GO
 
@@ -247,14 +267,27 @@ GO
 -- ============================================================
 -- §8 : CHIFFREMENT TDE
 -- ============================================================
--- Sonder la présence de la vue (SQL 2008+)
+-- Sonder la présence de la vue (SQL 2008+) ET de encryption_state_desc
+-- (absente sur SQL 2017 : ne jamais la citer en dur, sinon la section n'émet
+-- rien et décale query_store_options / connections_encryption).
 IF OBJECT_ID('sys.dm_database_encryption_keys') IS NOT NULL
 BEGIN
+    DECLARE @tde_has_state_desc BIT =
+        CASE WHEN EXISTS (
+            SELECT 1 FROM sys.all_columns
+            WHERE object_id = OBJECT_ID('sys.dm_database_encryption_keys')
+              AND name = 'encryption_state_desc'
+        ) THEN 1 ELSE 0 END;
+    DECLARE @tde_state_desc_expr NVARCHAR(128) =
+        CASE WHEN @tde_has_state_desc = 1
+             THEN N'ek.encryption_state_desc'
+             ELSE N'CAST(NULL AS NVARCHAR(60))' END;
+    DECLARE @tde_sql NVARCHAR(MAX) = N'
 SELECT ISNULL((
     SELECT
         d.name AS database_name,
         ek.encryption_state,
-        ek.encryption_state_desc,
+        ' + @tde_state_desc_expr + N' AS encryption_state_desc,
         ek.key_algorithm,
         ek.key_length,
         ek.encryptor_type
@@ -262,7 +295,8 @@ SELECT ISNULL((
     JOIN sys.databases d ON d.database_id = ek.database_id
     WHERE d.name = DB_NAME()
 FOR JSON PATH
-), '[]') AS sections;
+), ''[]'') AS sections;';
+    EXEC sys.sp_executesql @tde_sql;
 END
 ELSE
 BEGIN
