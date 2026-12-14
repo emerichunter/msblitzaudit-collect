@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -55,6 +56,30 @@ def as_int(value):
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def as_float(value):
+    """Convertit en float sans lever d'exception ; 0.0 si non convertible."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def measured_family(bundle, relative):
+    """Charge une famille et renvoie (données, raison_absence).
+
+    Une famille absente ou déclarée `_present: false` renvoie (None, raison) :
+    l'appelant la traduit en NA motivé. Un tableau vide `[]` est une mesure
+    valide (zéro ligne) et n'est donc PAS une absence.
+    """
+    data, err = load_json(bundle, relative)
+    if err:
+        return None, err
+    if isinstance(data, dict) and data.get("_present") is False:
+        reason = data.get("_reason") or "famille déclarée absente"
+        return None, reason
+    return data, None
 
 
 def json_files(bundle, pattern):
@@ -640,6 +665,262 @@ def check_ag06(bundle):
     return not problems, detail
 
 
+# ---------------------------------------------------------------------------
+# Familles L4 : attentes, mémoire, sauvegardes, intégrité, Agent.
+# Polarité : ces contrôles renvoient True quand l'état mesuré est sain (aucun
+# anti-pattern) et False quand l'anti-pattern est mesuré. Sur une famille
+# absente / _present:false ils renvoient None -> NA motivé.
+# Seuils documentés (mesurés sur les bundles de référence SQL 2017/2019/2022) :
+#   * WAIT-01 : une attente non bénigne > 10 % du wait_time_ms total domine.
+#   * WAIT-02 : les attentes ciblées cumulées > 10 % du wait_time_ms total.
+#   * MEM-01  : un clerk hors buffer pool > 50 % de la mémoire hors buffer pool,
+#               ou un MEMORYCLERK_SQL* (hors buffer pool) > 40 % de ce total.
+#   * STAB-03 : sauvegarde complète (type D) de moins de 7 jours par base.
+#   * STAB-04 : aucune page suspecte dans msdb.dbo.suspect_pages.
+#   * AGENT-01: chaque job a un dernier run réussi (last_run_outcome = 1).
+# ---------------------------------------------------------------------------
+
+WAIT_DOMINANT_SHARE = 0.10
+WAIT_TARGETED_SHARE = 0.10
+MEM_DOMINANT_NONBP_SHARE = 0.50
+MEM_SQLCLERK_NONBP_SHARE = 0.40
+RECENT_BACKUP_DAYS = 7
+
+# Attentes bénignes / de fond : elles ne doivent jamais déclencher WAIT-01.
+WAIT_BENIGN_EXACT = frozenset({
+    "SLEEP_TASK",
+    "CHECKPOINT_QUEUE",
+    "LAZYWRITER_SLEEP",
+    "REQUEST_FOR_DEADLOCK_SEARCH",
+    "XE_TIMER_EVENT",
+    "SQLTRACE_BUFFER_FLUSH",
+    "SOS_WORK_DISPATCHER",
+})
+WAIT_BENIGN_PREFIXES = ("BROKER_",)
+
+# Attentes ciblées par WAIT-02.
+WAIT_TARGET_EXACT = frozenset({
+    "WRITELOG",
+    "CXPACKET",
+    "CXCONSUMER",
+    "RESOURCE_SEMAPHORE",
+})
+WAIT_TARGET_PREFIXES = ("PAGEIOLATCH_", "LCK_")
+
+
+def is_benign_wait(wait_type):
+    """Vrai si l'attente est du bruit de fond explicitement toléré."""
+    name = str(wait_type or "").upper()
+    return name in WAIT_BENIGN_EXACT or name.startswith(WAIT_BENIGN_PREFIXES)
+
+
+def is_targeted_wait(wait_type):
+    """Vrai si l'attente appartient aux familles surveillées par WAIT-02."""
+    name = str(wait_type or "").upper()
+    return name in WAIT_TARGET_EXACT or name.startswith(WAIT_TARGET_PREFIXES)
+
+
+def check_wait01(bundle):
+    """WAIT-01 : attente dominante non bénigne au-delà du seuil."""
+    data, reason = measured_family(bundle, "instance/wait_stats.json")
+    if reason:
+        return None, reason
+    rows = rows_of(data)
+    total = sum(as_float(r.get("wait_time_ms")) for r in rows)
+    if not rows or total <= 0:
+        return True, "0 attente mesurée (famille vide)"
+    candidates = [r for r in rows if not is_benign_wait(r.get("wait_type"))]
+    if not candidates:
+        return True, f"{len(rows)} attente(s), toutes bénignes"
+    top = max(candidates, key=lambda r: as_float(r.get("wait_time_ms")))
+    top_ms = as_float(top.get("wait_time_ms"))
+    share = top_ms / total
+    detail = (
+        f"{len(rows)} attentes ; dominante non bénigne "
+        f"{top.get('wait_type')}={top_ms:.0f} ms ({share:.1%}) ; "
+        f"seuil {WAIT_DOMINANT_SHARE:.0%}"
+    )
+    return share <= WAIT_DOMINANT_SHARE, detail
+
+
+def check_wait02(bundle):
+    """WAIT-02 : attentes ciblées (I/O, log, parallélisme, verrous) significatives."""
+    data, reason = measured_family(bundle, "instance/wait_stats.json")
+    if reason:
+        return None, reason
+    rows = rows_of(data)
+    total = sum(as_float(r.get("wait_time_ms")) for r in rows)
+    if not rows or total <= 0:
+        return True, "0 attente mesurée (famille vide)"
+    targeted = [r for r in rows if is_targeted_wait(r.get("wait_type"))]
+    targeted_ms = sum(as_float(r.get("wait_time_ms")) for r in targeted)
+    share = targeted_ms / total
+    top = sorted(targeted, key=lambda r: as_float(r.get("wait_time_ms")), reverse=True)[:3]
+    sample = ", ".join(
+        f"{r.get('wait_type')}={as_float(r.get('wait_time_ms')):.0f}ms" for r in top
+    ) or "aucune"
+    detail = (
+        f"ciblées={targeted_ms:.0f} ms ({share:.1%}) sur {total:.0f} ms ; "
+        f"seuil {WAIT_TARGETED_SHARE:.0%} ; top: {sample}"
+    )
+    return share <= WAIT_TARGETED_SHARE, detail
+
+
+def check_mem01(bundle):
+    """MEM-01 : clerk hors buffer pool qui domine, ou MEMORYCLERK_SQL* anormal."""
+    data, reason = measured_family(bundle, "instance/memory_clerks.json")
+    if reason:
+        return None, reason
+    rows = rows_of(data)
+    total = sum(as_float(r.get("pages_kb")) for r in rows)
+    if not rows or total <= 0:
+        return True, "0 clerk mesuré (famille vide)"
+    non_bp = [r for r in rows if str(r.get("type") or "") != "MEMORYCLERK_SQLBUFFERPOOL"]
+    non_bp_total = sum(as_float(r.get("pages_kb")) for r in non_bp)
+    if non_bp_total <= 0:
+        return True, "aucune mémoire hors buffer pool mesurée"
+    top = max(non_bp, key=lambda r: as_float(r.get("pages_kb")))
+    top_share = as_float(top.get("pages_kb")) / non_bp_total
+    sql_clerks = [
+        r for r in non_bp if str(r.get("type") or "").startswith("MEMORYCLERK_SQL")
+    ]
+    top_sql = max(sql_clerks, key=lambda r: as_float(r.get("pages_kb")), default=None)
+    sql_share = (
+        as_float(top_sql.get("pages_kb")) / non_bp_total if top_sql is not None else 0.0
+    )
+    problems = []
+    if top_share > MEM_DOMINANT_NONBP_SHARE:
+        problems.append(
+            f"{top.get('type')} domine hors buffer pool ({top_share:.1%} > "
+            f"{MEM_DOMINANT_NONBP_SHARE:.0%})"
+        )
+    if sql_share > MEM_SQLCLERK_NONBP_SHARE:
+        problems.append(
+            f"{top_sql.get('type')} anormal ({sql_share:.1%} > "
+            f"{MEM_SQLCLERK_NONBP_SHARE:.0%})"
+        )
+    detail = (
+        f"{len(rows)} clerks ; hors buffer pool {non_bp_total:.0f} KB ; "
+        f"premier={top.get('type')} {top_share:.1%}"
+    )
+    if top_sql is not None:
+        detail += f" ; premier SQL={top_sql.get('type')} {sql_share:.1%}"
+    if problems:
+        detail = "; ".join(problems) + " — " + detail
+    return not problems, detail
+
+
+def parse_backup_datetime(value):
+    """Parse un horodatage de sauvegarde (ISO, espace ou suffixe Z)."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip().replace(" ", "T")
+    if text.endswith("Z"):
+        text = text[:-1]
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
+    return moment
+
+
+def manifest_databases(bundle):
+    """Liste les bases mesurées (manifeste, repli sur les catalogues per-db)."""
+    manifest, err = load_json(bundle, "manifest.json")
+    databases = []
+    if not err and isinstance(manifest, dict):
+        value = manifest.get("databases")
+        if isinstance(value, list):
+            databases = [str(name) for name in value]
+    if not databases:
+        prefix = "catalog_db_"
+        for path in json_files(bundle, "catalog_db_*.json"):
+            if path.stem.startswith(prefix):
+                databases.append(path.stem[len(prefix):])
+    return databases
+
+
+def check_stab03(bundle):
+    """STAB-03 : base sans sauvegarde complète récente (ou backupset vide)."""
+    data, reason = measured_family(bundle, "backup/backupset.json")
+    if reason:
+        return None, reason
+    rows = rows_of(data)
+    databases = manifest_databases(bundle)
+    if not databases:
+        return None, "aucune liste de bases mesurée (manifeste/catalogues)"
+    newest = {}
+    for row in rows:
+        if str(row.get("backup_type") or "").upper() != "D":
+            continue
+        name = row.get("database_name")
+        moment = parse_backup_datetime(row.get("last_backup_finish"))
+        if not name or moment is None:
+            continue
+        if name not in newest or moment > newest[name]:
+            newest[name] = moment
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    cutoff = now - timedelta(days=RECENT_BACKUP_DAYS)
+    problems = []
+    recent = []
+    for name in databases:
+        moment = newest.get(name)
+        if moment is None:
+            problems.append(f"{name}=aucune sauvegarde complète")
+        elif moment < cutoff:
+            problems.append(f"{name}=dernière complète {moment.isoformat()} (> {RECENT_BACKUP_DAYS} j)")
+        else:
+            recent.append(f"{name}={moment.isoformat()}")
+    if problems:
+        detail = f"{len(rows)} ligne(s) backupset ; " + "; ".join(problems)
+        return False, detail
+    detail = (
+        f"{len(rows)} ligne(s) backupset ; complètes < {RECENT_BACKUP_DAYS} j : "
+        + (", ".join(recent) if recent else "aucune base à vérifier")
+    )
+    return True, detail
+
+
+def check_stab04(bundle):
+    """STAB-04 : pages suspectes détectées (integrity.json non vide)."""
+    data, reason = measured_family(bundle, "backup/integrity.json")
+    if reason:
+        return None, reason
+    rows = rows_of(data)
+    if not rows:
+        return True, "0 page suspecte mesurée (famille vide ou aucune ligne)"
+    sample = "; ".join(
+        f"db={r.get('database_id')} file={r.get('file_id')} page={r.get('page_id')} "
+        f"event={r.get('event_type')} errors={r.get('error_count')}"
+        for r in rows[:5]
+    )
+    suffix = f" (+{len(rows) - 5} autre(s))" if len(rows) > 5 else ""
+    return False, f"{len(rows)} page(s) suspecte(s) : {sample}{suffix}"
+
+
+def check_agent01(bundle):
+    """AGENT-01 : job en échec au dernier run, ou jamais exécuté."""
+    data, reason = measured_family(bundle, "agent/jobs.json")
+    if reason:
+        return None, reason
+    rows = rows_of(data)
+    if not rows:
+        return True, "0 job mesuré (famille vide ou aucun job)"
+    problems = []
+    for row in rows:
+        name = row.get("job_name") or row.get("name") or "?"
+        outcome = as_int(row.get("last_run_outcome"))
+        if outcome is None:
+            problems.append(f"{name}=jamais exécuté")
+        elif outcome != 1:
+            problems.append(f"{name}=last_run_outcome={outcome}")
+    if problems:
+        return False, f"{len(rows)} job(s) ; " + "; ".join(problems[:10])
+    return True, f"{len(rows)} job(s) ; tous en succès au dernier run"
+
+
 CHECKS = {
     "SEC-01": check_sec01,
     "SEC-02": check_sec02,
@@ -662,6 +943,12 @@ CHECKS = {
     "PERF-10": check_perf10,
     "PERF-11": check_perf11,
     "PERF-12": check_perf12,
+    "WAIT-01": check_wait01,
+    "WAIT-02": check_wait02,
+    "MEM-01": check_mem01,
+    "STAB-03": check_stab03,
+    "STAB-04": check_stab04,
+    "AGENT-01": check_agent01,
     "AG-01": check_ag01,
     "AG-02": check_ag02,
     "AG-03": check_ag03,

@@ -22,6 +22,9 @@ SEC-06	security	WARN	Login SQL sans CHECK_POLICY (blitz_weak_login)
 SEC-07	security	WARN	Aucun audit SQL Server configuré (sys.server_audits vide)
 STAB-01	stability	FAIL	Base blitz_bad_db en SIMPLE sans aucune sauvegarde (msdb.dbo.backupset absent)
 STAB-02	stability	FAIL	page_verify = NONE sur blitz_bad_db (corruption non détectable)
+STAB-03	stability	FAIL	Base sans sauvegarde complète de moins de 7 jours (blitz_bad_db/blitz_pct_growth sans type D)
+STAB-04	stability	PASS	Aucune page suspecte mesurée (msdb.dbo.suspect_pages vide → integrity.json = [])
+AGENT-01	stability	FAIL	Job Agent en échec au dernier run (blitz_failing_job last_run_outcome=0) ou jamais exécuté
 PERF-01	performance	WARN	MAXDOP = 0 sur instance multi-cœur (sys.configurations)
 PERF-02	performance	WARN	cost threshold for parallelism = 5 (défaut jamais touché)
 PERF-03	performance	WARN	optimize for ad hoc workloads = 0 (plan cache pollué)
@@ -34,6 +37,9 @@ PERF-09	performance	WARN	UDF scalaire T-SQL (dbo.fn_scalar_bad)
 PERF-10	performance	WARN	Index redondant (ix_a est préfixe de ix_a_b sur dbo.table_redundant_idx)
 PERF-11	performance	WARN	Autogrowth en % sur blitz_pct_growth (is_percent_growth=1)
 PERF-12	performance	NA	tempdb mono-fichier — conteneur Linux mono-instance : tempdb 2 fichiers, non représentatif
+WAIT-01	performance	PASS	Attente dominante non bénigne ≤ 10 % du wait_time_ms total (SOS_WORK_DISPATCHER/BROKER_* exclus)
+WAIT-02	performance	PASS	Attentes ciblées PAGEIOLATCH_*/WRITELOG/CXPACKET/CXCONSUMER/LCK_*/RESOURCE_SEMAPHORE ≤ 10 % du total
+MEM-01	performance	PASS	Clerk hors buffer pool ≤ 50 % de la mémoire hors buffer pool (MEMORYCLERK_SQL* ≤ 40 %)
 AG-01	cluster	AUTO	Réplica déconnecté (connected_state_desc != CONNECTED) ou operational_state_desc = NOT_HEALTHY (état NULL toléré)
 AG-02	cluster	AUTO	Base non synchronisée (synchronization_state_desc = NOT SYNCHRONIZING) ou synchronization_health_desc = NOT_HEALTHY
 AG-03	cluster	AUTO	SYNCHRONOUS_COMMIT + FAILOVER_MODE = MANUAL : bascule automatique absente (NA si CLUSTER_TYPE = NONE)

@@ -311,6 +311,85 @@ USE master;
 GO
 
 -- =============================================================================
+-- SECTION 9 : JOB SQL SERVER AGENT EN ÉCHEC
+-- =============================================================================
+-- [AGENT-01] Job Agent dont le dernier run (step_id=0) est en échec.
+-- sp_add_job fonctionne même Agent arrêté ; l'historique est inséré
+-- explicitement dans msdb.dbo.sysjobhistory pour que last_run_outcome=0
+-- soit mesuré sans dépendre de l'exécution réelle du job.
+-- Chaque étape est indépendante : un échec est capturé, la suite du seed
+-- n'est pas coupée.
+USE msdb;
+GO
+
+IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE name = N'blitz_failing_job')
+    EXEC msdb.dbo.sp_delete_job @job_name = N'blitz_failing_job',
+                                @delete_unused_schedule = 1;
+GO
+
+BEGIN TRY
+    EXEC msdb.dbo.sp_add_job
+        @job_name         = N'blitz_failing_job',
+        @enabled          = 1,
+        @description      = N'Job de test seed L4 : dernier run en echec',
+        @owner_login_name = N'sa';
+    EXEC msdb.dbo.sp_add_jobstep
+        @job_name      = N'blitz_failing_job',
+        @step_id       = 1,
+        @step_name     = N'step_noop',
+        @subsystem     = N'TSQL',
+        @command       = N'SELECT 1',
+        @database_name = N'master';
+    EXEC msdb.dbo.sp_add_jobserver
+        @job_name    = N'blitz_failing_job',
+        @server_name = N'(local)';
+END TRY
+BEGIN CATCH
+    PRINT 'creation job Agent ignoree : ' + ERROR_MESSAGE();
+END CATCH
+GO
+
+DECLARE @blitz_job_id UNIQUEIDENTIFIER =
+    (SELECT job_id FROM msdb.dbo.sysjobs WHERE name = N'blitz_failing_job');
+IF @blitz_job_id IS NOT NULL
+BEGIN
+    BEGIN TRY
+        INSERT INTO msdb.dbo.sysjobhistory
+            (job_id, step_id, step_name, sql_message_id, sql_severity, message,
+             run_status, run_date, run_time, run_duration,
+             operator_id_emailed, operator_id_netsent, operator_id_paged,
+             retries_attempted, server)
+        VALUES
+            (@blitz_job_id, 0, N'(Job outcome)', 0, 0,
+             N'echec simule par seed-ALL.sql', 0, 20260101, 0, 0,
+             0, 0, 0, 0, CAST(SERVERPROPERTY('ServerName') AS NVARCHAR(128)));
+    END TRY
+    BEGIN CATCH
+        PRINT 'historique job Agent ignore : ' + ERROR_MESSAGE();
+    END CATCH
+END
+GO
+
+USE master;
+GO
+
+-- =============================================================================
+-- SECTION 10 : FAMILLES SANS PLANTAGE DÉDIÉ (mesure documentée)
+-- =============================================================================
+-- [WAIT-01/WAIT-02] Le seed ne force pas d'attente artificielle : les attentes
+--   dominantes du conteneur restent le bruit de fond (SOS_WORK_DISPATCHER,
+--   BROKER_*, QDS_*, etc.). La détection d'une attente massive est prouvée
+--   hors ligne sur un bundle corrompu (gate 5).
+-- [MEM-01] Le seed ne force pas d'allocation mémoire : les clerks mesurés
+--   restent dans les seuils documentés (SOSNODE < 50 % hors buffer pool).
+--   Un clerk anormal est prouvé sur bundle corrompu (gate 5).
+-- [STAB-03] blitz_bad_db et blitz_pct_growth restent sans sauvegarde complète :
+--   le contrôle doit signaler l'absence de sauvegarde récente.
+-- [STAB-04] Aucune page suspecte n'est insérée dans msdb.dbo.suspect_pages :
+--   la famille vide `[]` est une mesure (aucune page suspecte) → PASS ;
+--   l'échec est prouvé sur bundle corrompu (gate 5).
+
+-- =============================================================================
 -- FIN DU SEED
 -- Résumé des faiblesses plantées :
 --   SEC-01 : sa activé
@@ -331,6 +410,8 @@ GO
 --   PERF-09 : UDF scalaire (fn_scalar_bad)
 --   PERF-10 : index redondant (ix_a masqué par ix_a_b)
 --   PERF-11 : autogrowth en % (blitz_pct_growth)
+--   STAB-03 : aucune sauvegarde complète récente pour blitz_bad_db/blitz_pct_growth
+--   AGENT-01 : job blitz_failing_job en échec (last_run_outcome=0)
 -- =============================================================================
-PRINT 'seed-ALL.sql terminé — 18 faiblesses plantées';
+PRINT 'seed-ALL.sql terminé — 20 faiblesses plantées';
 GO

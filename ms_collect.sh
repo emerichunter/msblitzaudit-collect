@@ -95,6 +95,10 @@ done
 # ---------------------------------------------------------------------------
 SQLCMD_CMD=""
 SQLCMD_IN_DOCKER=0
+# Code retour de la dernière exécution sqlcmd (0 = succès). Global car _sqlcmd
+# retourne toujours 0 pour que `set -e` ne tue pas la collecte sur une section
+# en erreur ; _sqlcmd_json lit ce code pour distinguer « vide mesuré » d'« erreur ».
+SQLCMD_LAST_RC=0
 
 if [[ -n "$DOCKER_CONTAINER" ]]; then
   # Chercher sqlcmd dans le conteneur (chemin standard des images mssql)
@@ -167,17 +171,19 @@ _sqlcmd() {
     # Note : on n'utilise PAS -b ici car avec -b sqlcmd Linux ne crée pas
     # le fichier -o si une erreur survient. On capture les erreurs après coup.
     # -y 0 : largeur de colonne illimitée (essentiel pour JSON non tronqué)
+    local rc=0
     if [[ -n "$MS_PASSWORD" ]]; then
       docker exec -e "SQLCMDPASSWORD=${MS_PASSWORD}" "$DOCKER_CONTAINER" \
         "$SQLCMD_CMD" -S "localhost,${MS_PORT}" -U "$MS_USER" \
           -d "$db" -C -y 0 -i "$tmp_in" -o "$tmp_out" \
-          2>/dev/null || true
+          2>/dev/null || rc=$?
     else
       docker exec "$DOCKER_CONTAINER" \
         "$SQLCMD_CMD" -S "localhost,${MS_PORT}" -U "$MS_USER" \
           -d "$db" -C -y 0 -i "$tmp_in" -o "$tmp_out" \
-          2>/dev/null || true
+          2>/dev/null || rc=$?
     fi
+    SQLCMD_LAST_RC="$rc"
 
     docker cp "${DOCKER_CONTAINER}:${tmp_out}" "$out_file" 2>/dev/null \
       || printf '{"_sqlcmd_error":"docker_cp_failed"}' > "$out_file"
@@ -186,7 +192,9 @@ _sqlcmd() {
   else
     local conn_args=(-S "${MS_HOST},${MS_PORT}" -U "$MS_USER" -d "$db" -C -b)
     [[ -n "$MS_PASSWORD" ]] && conn_args+=(-P "$MS_PASSWORD")
-    "$SQLCMD_CMD" "${conn_args[@]}" -i "$sql_file" -o "$out_file" 2>/dev/null || true
+    local rc=0
+    "$SQLCMD_CMD" "${conn_args[@]}" -i "$sql_file" -o "$out_file" 2>/dev/null || rc=$?
+    SQLCMD_LAST_RC="$rc"
   fi
 }
 
@@ -271,15 +279,27 @@ PYEOF
 }
 
 # _sqlcmd_json QUERY OUT_FILE [DATABASE]
-# Exécute une requête et extrait le JSON propre dans OUT_FILE
+# Exécute une requête et extrait le JSON propre dans OUT_FILE.
+# Trois cas explicites (un zéro mesuré n'est pas une panne) :
+#   * code sqlcmd 0 + sortie vide  → `[]` (JSON valide : famille mesurée, 0 ligne)
+#   * code sqlcmd 0 + sortie non vide mais non parsable → fallback _present:false
+#   * code sqlcmd non nul → fallback _present:false avec le code en raison
 _sqlcmd_json() {
   local query="$1"
   local out_file="$2"
   local db="${3:-master}"
-  local tmp_raw
+  local tmp_raw rc
   tmp_raw="$(mktemp /tmp/blitz_raw_XXXXXX.txt)"
   _sqlcmd_query "$query" "$tmp_raw" "$db"
-  _clean_json_file "$tmp_raw" > "$out_file"
+  rc="${SQLCMD_LAST_RC:-0}"
+  if [[ "$rc" -ne 0 ]]; then
+    printf '{"_family":"unknown","_present":false,"_reason":"sqlcmd_exit_%s"}' "$rc" > "$out_file"
+  elif [[ -z "$(tr -d '[:space:]' < "$tmp_raw" 2>/dev/null)" ]]; then
+    # FOR JSON PATH sur un jeu vide n'émet rien : c'est une mesure (zéro ligne).
+    printf '[]' > "$out_file"
+  else
+    _clean_json_file "$tmp_raw" > "$out_file"
+  fi
   rm -f "$tmp_raw"
 }
 
