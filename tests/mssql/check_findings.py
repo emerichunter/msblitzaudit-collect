@@ -523,18 +523,35 @@ def check_ag02(bundle):
 
 
 def check_ag03(bundle):
-    """AG-03 : SYNCHRONOUS_COMMIT + FAILOVER_MODE MANUAL (pas de bascule auto)."""
+    """AG-03 : SYNCHRONOUS_COMMIT + FAILOVER_MODE MANUAL (pas de bascule auto).
+
+    NA conditionnel quand toutes les AG mesurées sont en CLUSTER_TYPE = NONE :
+    ce mode ne porte pas de bascule automatique par construction, ce n'est pas
+    un anti-pattern de configuration.
+    """
     ags, err = ag_topology(bundle)
     if err:
         return False, err
     problems = []
+    skipped = []
+    evaluated = 0
     for ag in ags:
+        name = ag.get("ag_name") or ag.get("name") or "?"
+        if (ag.get("cluster_type_desc") or "").upper() == "NONE":
+            skipped.append(name)
+            continue
         for replica in ag_replicas_of(ag):
-            name = replica.get("replica_server_name") or "?"
+            evaluated += 1
+            rname = replica.get("replica_server_name") or "?"
             mode = (replica.get("availability_mode_desc") or "").upper()
             failover = (replica.get("failover_mode_desc") or "").upper()
             if mode == "SYNCHRONOUS_COMMIT" and failover == "MANUAL":
-                problems.append(f"{name} {mode}/{failover}")
+                problems.append(f"{rname} {mode}/{failover}")
+    if evaluated == 0:
+        return None, (
+            f"cluster_type_desc=NONE sur {', '.join(skipped) or 'aucune AG'} : "
+            "bascule automatique inexistante par construction"
+        )
     detail = (
         "aucun réplica SYNCHRONOUS_COMMIT en bascule MANUAL"
         if not problems
@@ -567,20 +584,33 @@ def check_ag04(bundle):
 
 
 def check_ag05(bundle):
-    """AG-05 : aucun listener configuré (CLUSTER_TYPE = NONE ou listeners vide)."""
+    """AG-05 : aucun listener configuré (CLUSTER_TYPE = NONE ou listeners vide).
+
+    NA conditionnel quand toutes les AG mesurées sont en CLUSTER_TYPE = NONE :
+    ce mode n'admet pas de listener, ce n'est pas un anti-pattern.
+    """
     ags, err = ag_topology(bundle)
     if err:
         return False, err
     problems = []
+    skipped = []
+    evaluated = 0
     for ag in ags:
         name = ag.get("ag_name") or ag.get("name") or "?"
         cluster = (ag.get("cluster_type_desc") or "").upper()
+        if cluster == "NONE":
+            skipped.append(name)
+            continue
+        evaluated += 1
         listeners = ag.get("listeners")
         listener_count = len(listeners) if isinstance(listeners, list) else 0
-        if cluster == "NONE":
-            problems.append(f"{name} cluster_type_desc=NONE")
         if listener_count == 0:
             problems.append(f"{name} listeners=0")
+    if evaluated == 0:
+        return None, (
+            f"cluster_type_desc=NONE sur {', '.join(skipped) or 'aucune AG'} : "
+            "aucun listener possible dans ce mode"
+        )
     detail = (
         "chaque AG a un listener et un type de cluster non NONE"
         if not problems
@@ -723,6 +753,12 @@ def main(argv=None):
             continue
 
         found, detail = check(bundle)
+        if found is None:
+            # NA conditionnel motivé par une mesure (AG absente, cluster_type = NONE...)
+            conditional_na += 1
+            if not args.quiet:
+                print(f"  NA    {check_id} : {description} — {detail}")
+            continue
         if found:
             passed += 1
             if not args.quiet:
@@ -741,7 +777,7 @@ def main(argv=None):
     if conditional_na:
         print(
             f"  {conditional_na} contrôle(s) AG en NA conditionnel "
-            "(famille AG absente, hors décompte des ignorés)"
+            "(hors décompte des ignorés)"
         )
     if failures:
         print()

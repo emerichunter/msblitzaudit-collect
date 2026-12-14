@@ -36,7 +36,7 @@ PERF-11	performance	WARN	Autogrowth en % sur blitz_pct_growth (is_percent_growth
 PERF-12	performance	NA	tempdb mono-fichier — conteneur Linux mono-instance : tempdb 2 fichiers, non représentatif
 AG-01	cluster	AUTO	Réplica déconnecté (connected_state_desc != CONNECTED) ou operational_state_desc = NOT_HEALTHY (état NULL toléré)
 AG-02	cluster	AUTO	Base non synchronisée (synchronization_state_desc = NOT SYNCHRONIZING) ou synchronization_health_desc = NOT_HEALTHY
-AG-03	cluster	AUTO	SYNCHRONOUS_COMMIT + FAILOVER_MODE = MANUAL : bascule automatique absente (signal)
+AG-03	cluster	AUTO	SYNCHRONOUS_COMMIT + FAILOVER_MODE = MANUAL : bascule automatique absente (NA si CLUSTER_TYPE = NONE)
 AG-04	cluster	AUTO	Flux de synchronisation suspendu (is_suspended = true)
-AG-05	cluster	AUTO	Aucun listener configuré (CLUSTER_TYPE = NONE ou liste listeners vide)
+AG-05	cluster	AUTO	Aucun listener configuré (NA si CLUSTER_TYPE = NONE, sinon listeners vide = FAIL)
 AG-06	cluster	AUTO	SEEDING_MODE = MANUAL : seed manuel à qualifier (sauvegarde/restauration)
