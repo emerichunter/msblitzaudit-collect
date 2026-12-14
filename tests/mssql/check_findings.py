@@ -875,12 +875,12 @@ def check_stab03(bundle):
             recent.append(f"{name}={moment.isoformat()}")
     if problems:
         detail = f"{len(rows)} ligne(s) backupset ; " + "; ".join(problems)
-        return False, detail
+        return True, detail
     detail = (
         f"{len(rows)} ligne(s) backupset ; complètes < {RECENT_BACKUP_DAYS} j : "
         + (", ".join(recent) if recent else "aucune base à vérifier")
     )
-    return True, detail
+    return False, detail
 
 
 def check_stab04(bundle):
@@ -907,7 +907,7 @@ def check_agent01(bundle):
         return None, reason
     rows = rows_of(data)
     if not rows:
-        return True, "0 job mesuré (famille vide ou aucun job)"
+        return False, "0 job mesuré (famille vide ou aucun job)"
     problems = []
     for row in rows:
         name = row.get("job_name") or row.get("name") or "?"
@@ -917,8 +917,8 @@ def check_agent01(bundle):
         elif outcome != 1:
             problems.append(f"{name}=last_run_outcome={outcome}")
     if problems:
-        return False, f"{len(rows)} job(s) ; " + "; ".join(problems[:10])
-    return True, f"{len(rows)} job(s) ; tous en succès au dernier run"
+        return True, f"{len(rows)} job(s) ; " + "; ".join(problems[:10])
+    return False, f"{len(rows)} job(s) ; tous en succès au dernier run"
 
 
 CHECKS = {
@@ -1063,7 +1063,7 @@ def main(argv=None):
     print(f"  {passed} passés, {failed} échoués, {skipped} ignorés")
     if conditional_na:
         print(
-            f"  {conditional_na} contrôle(s) AG en NA conditionnel "
+            f"  {conditional_na} contrôle(s) en NA conditionnel "
             "(hors décompte des ignorés)"
         )
     if failures:
