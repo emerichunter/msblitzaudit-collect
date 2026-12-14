@@ -62,6 +62,57 @@ def json_files(bundle, pattern):
     return sorted(Path(bundle).glob(pattern))
 
 
+def ag_topology(bundle):
+    """Charge hadr/ag_topology.json et renvoie (liste d'AG, erreur).
+
+    La collecte corrigée émet un tableau d'AG. Les anciens bundles pouvaient
+    contenir un objet unique ou un objet de déclaration d'absence.
+    """
+    data, err = load_json(bundle, "hadr/ag_topology.json")
+    if err:
+        return [], err
+    if isinstance(data, list):
+        return data, None
+    if isinstance(data, dict):
+        for key in ("availability_groups", "rows", "ags"):
+            value = data.get(key)
+            if isinstance(value, list):
+                return value, None
+        if data.get("_present") is False or data.get("ag_name") is None:
+            reason = data.get("_reason") or "aucune availability group"
+            return [], reason
+        return [data], None
+    return [], "hadr/ag_topology.json de format inattendu"
+
+
+def ag_replica_rows(bundle):
+    """Charge hadr/replica_states.json et renvoie (lignes, erreur)."""
+    data, err = load_json(bundle, "hadr/replica_states.json")
+    if err:
+        return [], err
+    if isinstance(data, list):
+        return data, None
+    if isinstance(data, dict) and isinstance(data.get("rows"), list):
+        return data["rows"], None
+    return [], "hadr/replica_states.json de format inattendu"
+
+
+def ag_replicas_of(ag):
+    """Renvoie la liste des réplicas d'un objet AG (tolère un format plat)."""
+    replicas = ag.get("replicas")
+    if isinstance(replicas, list):
+        return replicas
+    if ag.get("replica_server_name"):
+        return [ag]
+    return []
+
+
+def bundle_has_ag(bundle):
+    """Vrai si le bundle mesure au moins une availability group."""
+    ags, err = ag_topology(bundle)
+    return (bool(ags) and err is None), (err or "aucune availability group")
+
+
 def check_sec01(bundle):
     """SEC-01 : login sa actif et non désactivé."""
     data, err = load_json(bundle, "instance/server_principals.json")
@@ -416,6 +467,149 @@ def check_perf12(bundle):
     return found, f"{len(rows)} fichier(s) tempdb, {len(data_files)} ROWS ; attendu exactement 1 ROWS"
 
 
+# ---------------------------------------------------------------------------
+# Contrôles Always On (AG-*). Convention inverse des contrôles de seed :
+# la fonction renvoie True quand l'AG est saine (PASS) et False quand un
+# anti-pattern est mesuré (FAIL). Sur une instance sans AG, le harnais les
+# rend NA (motivé) au lieu de les évaluer.
+# ---------------------------------------------------------------------------
+
+def check_ag01(bundle):
+    """AG-01 : réplica déconnecté ou operational_state = NOT_HEALTHY."""
+    ags, err = ag_topology(bundle)
+    if err:
+        return False, err
+    problems = []
+    for ag in ags:
+        for replica in ag_replicas_of(ag):
+            name = replica.get("replica_server_name") or "?"
+            connected = (replica.get("connected_state_desc") or "").upper()
+            operational = (replica.get("operational_state_desc") or "").upper()
+            if connected and connected != "CONNECTED":
+                problems.append(f"{name} connected_state_desc={connected}")
+            if operational == "NOT_HEALTHY":
+                problems.append(f"{name} operational_state_desc={operational}")
+    detail = (
+        "aucun réplica déconnecté / NOT_HEALTHY (un état NULL est toléré)"
+        if not problems
+        else "; ".join(problems)
+    )
+    return not problems, detail
+
+
+def check_ag02(bundle):
+    """AG-02 : base non synchronisée ou synchronization_health = NOT_HEALTHY."""
+    rows, err = ag_replica_rows(bundle)
+    if err:
+        return False, err
+    if not rows:
+        return False, "hadr/replica_states.json ne contient aucune ligne"
+    problems = []
+    for row in rows:
+        name = row.get("replica_server_name") or "?"
+        database = row.get("database_name") or "?"
+        state = (row.get("synchronization_state_desc") or "").upper()
+        health = (row.get("synchronization_health_desc") or "").upper()
+        if health == "NOT_HEALTHY":
+            problems.append(f"{name}/{database} synchronization_health_desc={health}")
+        if state == "NOT SYNCHRONIZING":
+            problems.append(f"{name}/{database} synchronization_state_desc={state}")
+    detail = (
+        f"{len(rows)} état(s) de base ; aucun NOT SYNCHRONIZING / NOT_HEALTHY"
+        if not problems
+        else "; ".join(problems)
+    )
+    return not problems, detail
+
+
+def check_ag03(bundle):
+    """AG-03 : SYNCHRONOUS_COMMIT + FAILOVER_MODE MANUAL (pas de bascule auto)."""
+    ags, err = ag_topology(bundle)
+    if err:
+        return False, err
+    problems = []
+    for ag in ags:
+        for replica in ag_replicas_of(ag):
+            name = replica.get("replica_server_name") or "?"
+            mode = (replica.get("availability_mode_desc") or "").upper()
+            failover = (replica.get("failover_mode_desc") or "").upper()
+            if mode == "SYNCHRONOUS_COMMIT" and failover == "MANUAL":
+                problems.append(f"{name} {mode}/{failover}")
+    detail = (
+        "aucun réplica SYNCHRONOUS_COMMIT en bascule MANUAL"
+        if not problems
+        else "bascule automatique absente : " + "; ".join(problems)
+    )
+    return not problems, detail
+
+
+def check_ag04(bundle):
+    """AG-04 : flux de synchronisation suspendu (is_suspended = true)."""
+    rows, err = ag_replica_rows(bundle)
+    if err:
+        return False, err
+    if not rows:
+        return False, "hadr/replica_states.json ne contient aucune ligne"
+    problems = []
+    for row in rows:
+        if row.get("is_suspended") is True:
+            problems.append(
+                f"{row.get('replica_server_name') or '?'}/"
+                f"{row.get('database_name') or '?'} "
+                f"suspend_reason_desc={row.get('suspend_reason_desc')}"
+            )
+    detail = (
+        f"{len(rows)} état(s) de base ; aucun flux suspendu"
+        if not problems
+        else "flux suspendu : " + "; ".join(problems)
+    )
+    return not problems, detail
+
+
+def check_ag05(bundle):
+    """AG-05 : aucun listener configuré (CLUSTER_TYPE = NONE ou listeners vide)."""
+    ags, err = ag_topology(bundle)
+    if err:
+        return False, err
+    problems = []
+    for ag in ags:
+        name = ag.get("ag_name") or ag.get("name") or "?"
+        cluster = (ag.get("cluster_type_desc") or "").upper()
+        listeners = ag.get("listeners")
+        listener_count = len(listeners) if isinstance(listeners, list) else 0
+        if cluster == "NONE":
+            problems.append(f"{name} cluster_type_desc=NONE")
+        if listener_count == 0:
+            problems.append(f"{name} listeners=0")
+    detail = (
+        "chaque AG a un listener et un type de cluster non NONE"
+        if not problems
+        else "; ".join(problems)
+    )
+    return not problems, detail
+
+
+def check_ag06(bundle):
+    """AG-06 : SEEDING_MODE = MANUAL (seed à qualifier : sauvegarde/restauration)."""
+    ags, err = ag_topology(bundle)
+    if err:
+        return False, err
+    problems = []
+    for ag in ags:
+        for replica in ag_replicas_of(ag):
+            name = replica.get("replica_server_name") or "?"
+            seeding = (replica.get("seeding_mode_desc") or "").upper()
+            if seeding == "MANUAL":
+                problems.append(f"{name} seeding_mode_desc=MANUAL")
+    detail = (
+        "aucun réplica en seed MANUAL"
+        if not problems
+        else "seed MANUAL (vérifier la sauvegarde/restauration) : "
+        + "; ".join(problems)
+    )
+    return not problems, detail
+
+
 CHECKS = {
     "SEC-01": check_sec01,
     "SEC-02": check_sec02,
@@ -438,7 +632,18 @@ CHECKS = {
     "PERF-10": check_perf10,
     "PERF-11": check_perf11,
     "PERF-12": check_perf12,
+    "AG-01": check_ag01,
+    "AG-02": check_ag02,
+    "AG-03": check_ag03,
+    "AG-04": check_ag04,
+    "AG-05": check_ag05,
+    "AG-06": check_ag06,
 }
+
+# Contrôles conditionnels : évalués seulement quand une availability group est
+# réellement mesurée. Sur une instance sans AG ils sont NA (et n'entrent pas
+# dans le compteur « ignorés », qui reste le reflet des NA statiques d'expected).
+AG_CHECK_IDS = frozenset({"AG-01", "AG-02", "AG-03", "AG-04", "AG-05", "AG-06"})
 
 
 def read_expected(path):
@@ -483,7 +688,9 @@ def main(argv=None):
 
     controls = read_expected(args.expected)
     passed = failed = skipped = 0
+    conditional_na = 0
     failures = []
+    has_ag, ag_reason = bundle_has_ag(bundle)
 
     if not args.quiet:
         print()
@@ -506,11 +713,22 @@ def main(argv=None):
                 print(f"  SKIP  {check_id} : {description} — contrôle non implémenté")
             continue
 
+        if check_id in AG_CHECK_IDS and not has_ag:
+            conditional_na += 1
+            if not args.quiet:
+                print(
+                    f"  NA    {check_id} : {description} — "
+                    f"famille AG absente ({ag_reason})"
+                )
+            continue
+
         found, detail = check(bundle)
         if found:
             passed += 1
             if not args.quiet:
                 print(f"  PASS  {check_id} : {description}")
+                if check_id in AG_CHECK_IDS:
+                    print(f"        détail : {detail}")
         else:
             failed += 1
             failures.append(f"{check_id}: {description}")
@@ -520,6 +738,11 @@ def main(argv=None):
 
     print()
     print(f"  {passed} passés, {failed} échoués, {skipped} ignorés")
+    if conditional_na:
+        print(
+            f"  {conditional_na} contrôle(s) AG en NA conditionnel "
+            "(famille AG absente, hors décompte des ignorés)"
+        )
     if failures:
         print()
         print("  Contrôles en échec :")

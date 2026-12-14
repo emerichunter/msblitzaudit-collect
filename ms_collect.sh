@@ -256,10 +256,14 @@ for i, ch in enumerate(text):
 for chunk in chunks:
     try:
         json.loads(chunk)
-        # Écrire directement dans le fichier (stdout → remplace le fichier brut)
-        print(chunk, end='')
-        raise SystemExit(0)
-    except: pass
+    except Exception:
+        # Ce blob n'est pas du JSON valide : essayer le suivant.
+        continue
+    # Écrire directement dans le fichier (stdout → remplace le fichier brut).
+    # NB : l'arrêt doit être HORS du try, sinon un `except` large avalerait
+    # SystemExit et un second document de secours serait concaténé au premier.
+    print(chunk, end='')
+    raise SystemExit(0)
 
 # Aucun JSON valide trouvé
 print('{"_family":"unknown","_present":false,"_reason":"no_valid_json_in_sqlcmd_output"}', end='')
@@ -787,48 +791,176 @@ HADR_ENABLED="$(_sqlcmd_val "SELECT CAST(ISNULL(SERVERPROPERTY('IsHadrEnabled'),
 if [[ "$HADR_ENABLED" == "1" ]]; then
   _ok "Always On détecté — collecte HADR"
 
-  # Topologie AG
+  # Topologie AG — un seul document JSON : tableau d'AG, chaque AG portant ses
+  # réplicas et ses listeners en sous-tableaux. Les colonnes apparues après
+  # SQL 2012/2016 sont sondées (COL_LENGTH) avant d'être citées : une colonne
+  # absente est substituée par NULL au lieu de tuer la section.
+  # role_desc n'existe PAS dans sys.availability_replicas ; il vit dans
+  # sys.dm_hadr_availability_replica_states (jointure sur replica_id+group_id).
   _sqlcmd_json "
   SET NOCOUNT ON;
+
+  DECLARE @ag_extra NVARCHAR(MAX) = N'';
+  IF COL_LENGTH('sys.availability_groups','cluster_type_desc') IS NOT NULL
+      SET @ag_extra += N', ag.cluster_type_desc';
+  ELSE
+      SET @ag_extra += N', CAST(NULL AS NVARCHAR(60)) AS cluster_type_desc';
+  IF COL_LENGTH('sys.availability_groups','required_synchronized_secondaries_to_commit') IS NOT NULL
+      SET @ag_extra += N', ag.required_synchronized_secondaries_to_commit';
+  ELSE
+      SET @ag_extra += N', CAST(NULL AS INT) AS required_synchronized_secondaries_to_commit';
+  IF COL_LENGTH('sys.availability_groups','is_distributed') IS NOT NULL
+      SET @ag_extra += N', ag.is_distributed';
+  ELSE
+      SET @ag_extra += N', CAST(NULL AS BIT) AS is_distributed';
+  IF COL_LENGTH('sys.availability_groups','basic_features') IS NOT NULL
+      SET @ag_extra += N', ag.basic_features';
+  ELSE
+      SET @ag_extra += N', CAST(NULL AS BIT) AS basic_features';
+
+  DECLARE @ar_extra NVARCHAR(MAX) = N'';
+  IF COL_LENGTH('sys.availability_replicas','seeding_mode_desc') IS NOT NULL
+      SET @ar_extra += N', ar.seeding_mode_desc';
+  ELSE
+      SET @ar_extra += N', CAST(NULL AS NVARCHAR(60)) AS seeding_mode_desc';
+  IF COL_LENGTH('sys.availability_replicas','session_timeout') IS NOT NULL
+      SET @ar_extra += N', ar.session_timeout';
+  ELSE
+      SET @ar_extra += N', CAST(NULL AS INT) AS session_timeout';
+  IF COL_LENGTH('sys.availability_replicas','primary_role_allow_connections_desc') IS NOT NULL
+      SET @ar_extra += N', ar.primary_role_allow_connections_desc';
+  ELSE
+      SET @ar_extra += N', CAST(NULL AS NVARCHAR(60)) AS primary_role_allow_connections_desc';
+  IF COL_LENGTH('sys.availability_replicas','secondary_role_allow_connections_desc') IS NOT NULL
+      SET @ar_extra += N', ar.secondary_role_allow_connections_desc';
+  ELSE
+      SET @ar_extra += N', CAST(NULL AS NVARCHAR(60)) AS secondary_role_allow_connections_desc';
+  IF COL_LENGTH('sys.availability_replicas','backup_priority') IS NOT NULL
+      SET @ar_extra += N', ar.backup_priority';
+  ELSE
+      SET @ar_extra += N', CAST(NULL AS INT) AS backup_priority';
+  IF COL_LENGTH('sys.availability_replicas','read_only_routing_url') IS NOT NULL
+      SET @ar_extra += N', ar.read_only_routing_url';
+  ELSE
+      SET @ar_extra += N', CAST(NULL AS NVARCHAR(256)) AS read_only_routing_url';
+
+  DECLARE @listener_extra NVARCHAR(MAX) = N'';
+  IF COL_LENGTH('sys.availability_group_listeners','is_conformant') IS NOT NULL
+      SET @listener_extra += N', arl.is_conformant';
+  ELSE
+      SET @listener_extra += N', CAST(NULL AS BIT) AS is_conformant';
+
+  DECLARE @sql NVARCHAR(MAX) = N'
   SELECT
       ag.name AS ag_name,
       ag.group_id,
       ag.automated_backup_preference_desc,
-      ar.replica_server_name,
-      ar.availability_mode_desc,
-      ar.failover_mode_desc,
-      ar.role_desc,
-      ar.read_only_routing_url,
-      arl.dns_name AS listener_dns,
-      arl.port     AS listener_port
+      ag.db_failover,
+      ag.health_check_timeout'
+      + @ag_extra + N',
+      JSON_QUERY(ISNULL((
+          SELECT
+              ar.replica_server_name,
+              ar.availability_mode_desc,
+              ar.failover_mode_desc'
+              + @ar_extra + N',
+              ars.role_desc,
+              ars.operational_state_desc,
+              ars.connected_state_desc,
+              ars.recovery_health_desc,
+              ars.synchronization_health_desc
+          FROM sys.availability_replicas ar
+          LEFT JOIN sys.dm_hadr_availability_replica_states ars
+              ON ars.replica_id = ar.replica_id
+             AND ars.group_id = ar.group_id
+          WHERE ar.group_id = ag.group_id
+          ORDER BY ar.replica_server_name
+          FOR JSON PATH, INCLUDE_NULL_VALUES
+      ), ''[]'')) AS replicas,
+      JSON_QUERY(ISNULL((
+          SELECT
+              arl.dns_name,
+              arl.port'
+              + @listener_extra + N'
+          FROM sys.availability_group_listeners arl
+          WHERE arl.group_id = ag.group_id
+          ORDER BY arl.dns_name
+          FOR JSON PATH, INCLUDE_NULL_VALUES
+      ), ''[]'')) AS listeners
   FROM sys.availability_groups ag
-  JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
-  LEFT JOIN sys.availability_group_listeners arl ON arl.group_id = ag.group_id
-  ORDER BY ag.name, ar.replica_server_name
-  FOR JSON PATH;
+  ORDER BY ag.name
+  FOR JSON PATH, INCLUDE_NULL_VALUES;';
+
+  EXEC sys.sp_executesql @sql;
   " "${OUTPUT_DIR}/hadr/ag_topology.json"
 
-  # États par réplica
+  # États par base/réplica — un seul tableau JSON valide. Les champs optionnels
+  # (secondary_lag_seconds, is_commit_participant, …) sont sondés au catalogue.
   _sqlcmd_json "
   SET NOCOUNT ON;
-  SELECT
-      ag.name AS ag_name,
-      adb.database_name,
-      rs.replica_id,
-      rs.synchronization_state_desc,
-      rs.synchronization_health_desc,
-      rs.log_send_queue_size,
-      rs.redo_queue_size,
-      rs.redo_rate,
-      rs.last_commit_time,
-      rs.is_suspended,
-      rs.suspend_reason_desc
-  FROM sys.dm_hadr_database_replica_states rs
-  JOIN sys.availability_databases_cluster adb ON adb.group_database_id = rs.group_database_id
-  JOIN sys.availability_groups ag ON ag.group_id = rs.group_id
-  ORDER BY ag.name, adb.database_name
-  FOR JSON PATH;
+
+  DECLARE @lag_expr NVARCHAR(128) =
+      CASE WHEN COL_LENGTH('sys.dm_hadr_database_replica_states','secondary_lag_seconds') IS NOT NULL
+           THEN N'rs.secondary_lag_seconds' ELSE N'CAST(NULL AS BIGINT)' END;
+  DECLARE @commit_expr NVARCHAR(128) =
+      CASE WHEN COL_LENGTH('sys.dm_hadr_database_replica_states','is_commit_participant') IS NOT NULL
+           THEN N'rs.is_commit_participant' ELSE N'CAST(NULL AS BIT)' END;
+  DECLARE @send_rate_expr NVARCHAR(128) =
+      CASE WHEN COL_LENGTH('sys.dm_hadr_database_replica_states','log_send_rate') IS NOT NULL
+           THEN N'rs.log_send_rate' ELSE N'CAST(NULL AS BIGINT)' END;
+  DECLARE @suspend_reason_expr NVARCHAR(128) =
+      CASE WHEN COL_LENGTH('sys.dm_hadr_database_replica_states','suspend_reason_desc') IS NOT NULL
+           THEN N'rs.suspend_reason_desc' ELSE N'CAST(NULL AS NVARCHAR(60))' END;
+
+  DECLARE @sql NVARCHAR(MAX) = N'
+  SELECT ISNULL((
+      SELECT
+          ag.name AS ag_name,
+          adb.database_name,
+          ar.replica_server_name,
+          rs.group_database_id,
+          rs.synchronization_state_desc,
+          rs.synchronization_health_desc,
+          rs.log_send_queue_size,
+          ' + @send_rate_expr + N' AS log_send_rate,
+          rs.redo_queue_size,
+          rs.redo_rate,
+          rs.last_commit_time,
+          rs.is_suspended,
+          ' + @suspend_reason_expr + N' AS suspend_reason_desc,
+          ' + @lag_expr + N' AS secondary_lag_seconds,
+          ' + @commit_expr + N' AS is_commit_participant
+      FROM sys.dm_hadr_database_replica_states rs
+      JOIN sys.availability_databases_cluster adb
+          ON adb.group_database_id = rs.group_database_id
+         AND adb.group_id = rs.group_id
+      JOIN sys.availability_replicas ar
+          ON ar.replica_id = rs.replica_id
+         AND ar.group_id = rs.group_id
+      JOIN sys.availability_groups ag ON ag.group_id = rs.group_id
+      ORDER BY ag.name, adb.database_name, ar.replica_server_name
+      FOR JSON PATH, INCLUDE_NULL_VALUES
+  ), ''[]'');';
+
+  EXEC sys.sp_executesql @sql;
   " "${OUTPUT_DIR}/hadr/replica_states.json"
+
+  # Mirroring (déprécié) : un AG actif exclut le mirroring, mais le fichier doit
+  # rester un document JSON valide — [] mesuré vaut mieux qu'un fallback ambigu.
+  _sqlcmd_json "
+  SET NOCOUNT ON;
+  SELECT ISNULL((
+  SELECT
+      d.name AS database_name,
+      dm.mirroring_state_desc,
+      dm.mirroring_role_desc,
+      dm.mirroring_safety_level_desc
+  FROM sys.databases d
+  JOIN sys.database_mirroring dm ON dm.database_id = d.database_id
+  WHERE dm.mirroring_state IS NOT NULL
+  FOR JSON PATH
+  ), '[]');
+  " "${OUTPUT_DIR}/hadr/mirroring.json"
 
   _ok "HADR collecté"
 else
@@ -841,9 +973,11 @@ else
     printf '{"_family":"hadr","_present":false,"_reason":"HADR_non_active_IsHadrEnabled=0"}' > "${OUTPUT_DIR}/hadr/ag_topology.json"
   fi
 
-  # Mirroring (déprécié mais à détecter)
+  # Mirroring (déprécié mais à détecter). ISNULL(...) garantit un tableau
+  # vide valide quand aucune base n'est miroitée (sinon sqlcmd n'émet rien).
   _sqlcmd_json "
   SET NOCOUNT ON;
+  SELECT ISNULL((
   SELECT
       d.name AS database_name,
       dm.mirroring_state_desc,
@@ -852,7 +986,8 @@ else
   FROM sys.databases d
   JOIN sys.database_mirroring dm ON dm.database_id = d.database_id
   WHERE dm.mirroring_state IS NOT NULL
-  FOR JSON PATH;
+  FOR JSON PATH
+  ), '[]');
   " "${OUTPUT_DIR}/hadr/mirroring.json"
 fi
 
