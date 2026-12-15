@@ -56,3 +56,8 @@ AG-03	cluster	AUTO	SYNCHRONOUS_COMMIT + FAILOVER_MODE = MANUAL : bascule automat
 AG-04	cluster	AUTO	Flux de synchronisation suspendu (is_suspended = true)
 AG-05	cluster	AUTO	Aucun listener configuré (NA si CLUSTER_TYPE = NONE, sinon listeners vide = FAIL)
 AG-06	cluster	AUTO	SEEDING_MODE = MANUAL : seed manuel à qualifier (sauvegarde/restauration)
+AG-07	cluster	AUTO	File de synchro (log_send_queue_size/redo_queue_size > 100 Mo) ou retard secondaire (secondary_lag_seconds > 60 s)
+AG-08	cluster	AUTO	low_water_mark_for_ghosts figé : un secondaire retient un LWM < LWM max de la même base
+AG-09	cluster	AUTO	Attentes Parallel Redo (PARALLEL_REDO_*, DIRTY_PAGE_TABLE_LOCK, DPT_ENTRY_LOCK) > 10 % du wait_time_ms total
+REPL-01	replication	FAIL	Backlog de distribution : UndelivCmdsInDistDB > 10000 (blitz_repl_db, blitz_pub) ou transaction publiée en attente > 900 s
+REPL-02	replication	FAIL	Publication en immediate_sync = 1 ET allow_anonymous = 1 (blitz_pub : synthèse immédiate + abonnés anonymes)

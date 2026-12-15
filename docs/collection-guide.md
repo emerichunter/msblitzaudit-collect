@@ -164,8 +164,18 @@ mssql_audit_<instance>_<horodatage>/
 │   └── stat_db_<base>.json    ← usage index, missing index, fragmentation, VLF (nombre + taille max)
 ├── backup/
 │   └── backupset.json         ← historique de sauvegarde agrégé
-└── agent/
-    └── jobs.json              ← jobs Agent (statut, propriétaire = type)
+├── agent/
+│   └── jobs.json              ← jobs Agent (statut, propriétaire = type)
+├── hadr/
+│   ├── ag_topology.json       ← AG, réplicas, listeners (dont is_contained, SQL 2022+)
+│   ├── replica_states.json    ← files de synchro + low_water_mark_for_ghosts (SQL 2019+)
+│   └── mirroring.json         ← mirroring (déprécié)
+└── repl/                      ← présent seulement si réplication configurée
+    ├── publications.json      ← immediate_sync, allow_anonymous, articles
+    ├── distribution_status.json ← backlog (UndelivCmdsInDistDB)
+    ├── commands.json          ← gros lots MSrepl_commands (taille seule, jamais le flux)
+    ├── pending_transactions.json ← transactions publiées en attente
+    └── agents.json            ← dernier message des agents de réplication
 ```
 
 ---

@@ -679,6 +679,114 @@ USE master;
 GO
 
 -- =============================================================================
+-- SECTION 13 : RÉPLICATION (L11.2)
+-- =============================================================================
+-- [REPL-01] backlog de commandes non livrées (UndelivCmdsInDistDB) dans la
+--           base de distribution : publication + abonnement self, écritures
+--           après la création de la publication sans distribution agent actif.
+-- [REPL-02] publication en immediate_sync=1 ET allow_anonymous=1 (synthèse
+--           initiale immédiate + abonnés anonymes : surface de sécurité).
+-- La réplication transactionnelle est configurable dans le conteneur Linux :
+-- le distributeur, la base distribution et les tables MSdistribution_* sont
+-- créés par sp_adddistributiondb. Le répertoire de travail du distributeur
+-- doit exister et être accessible à l'utilisateur mssql (le collecteur ne le
+-- crée pas : c'est un prérequis d'installation côté serveur).
+SET NOCOUNT ON;
+GO
+
+-- Réinitialisation complète de la réplication (idempotence) : on désinstalle le
+-- distributeur s'il existe, puis on reconstruit. C'est plus simple et plus sûr
+-- que de tenter de re-câbler une topologie partielle (publish=true échoue sur un
+-- distributeur laissé dans un état intermédiaire).
+BEGIN TRY
+    IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'distribution')
+        EXEC sp_dropdistributor @no_checks = 1, @ignore_distributor = 1;
+END TRY
+BEGIN CATCH
+    PRINT 'sp_dropdistributor ignoré : ' + ERROR_MESSAGE();
+END CATCH
+GO
+-- Supprime la base de distribution résiduelle si sp_dropdistributor l'a laissée.
+IF DB_ID('distribution') IS NOT NULL
+BEGIN
+    ALTER DATABASE distribution SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE distribution;
+END
+GO
+
+-- Répertoire de travail du distributeur (prérequis d'installation).
+-- (Créé hors SQL par le harnais : voir tests/mssql/run-findings-tests.sh.)
+GO
+
+-- [REPL-01] base publiée + article + abonnement self (push).
+IF DB_ID('blitz_repl_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE blitz_repl_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE blitz_repl_db;
+END
+GO
+CREATE DATABASE blitz_repl_db;
+GO
+ALTER DATABASE blitz_repl_db SET RECOVERY FULL;
+GO
+USE blitz_repl_db;
+GO
+IF OBJECT_ID('dbo.repl_t') IS NOT NULL DROP TABLE dbo.repl_t;
+CREATE TABLE dbo.repl_t (
+    id      INT PRIMARY KEY,
+    payload NVARCHAR(200) NOT NULL DEFAULT N'x'
+);
+GO
+INSERT INTO dbo.repl_t (id, payload)
+SELECT TOP (10) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), REPLICATE(N'x', 150)
+FROM sys.all_columns;
+GO
+USE master;
+GO
+
+-- Distributeur + base de distribution (idempotents).
+BEGIN TRY
+    EXEC sp_adddistributor @distributor = @@SERVERNAME;
+END TRY
+BEGIN CATCH
+    PRINT 'sp_adddistributor ignoré : ' + ERROR_MESSAGE();
+END CATCH
+GO
+BEGIN TRY
+    EXEC sp_adddistributiondb @database = N'distribution',
+        @data_folder = N'/var/opt/mssql/data',
+        @log_folder = N'/var/opt/mssql/data',
+        @security_mode = 1;
+END TRY
+BEGIN CATCH
+    PRINT 'sp_adddistributiondb ignoré : ' + ERROR_MESSAGE();
+END CATCH
+GO
+BEGIN TRY
+    EXEC sp_adddistpublisher @publisher = @@SERVERNAME,
+        @distribution_db = N'distribution', @security_mode = 1,
+        @working_directory = N'/var/opt/mssql/ReplData';
+END TRY
+BEGIN CATCH
+    PRINT 'sp_adddistpublisher ignoré : ' + ERROR_MESSAGE();
+END CATCH
+GO
+BEGIN TRY
+    EXEC sp_replicationdboption @dbname = N'blitz_repl_db',
+        @optname = N'publish', @value = N'true';
+END TRY
+BEGIN CATCH
+    PRINT 'sp_replicationdboption ignoré : ' + ERROR_MESSAGE();
+END CATCH
+GO
+
+-- [REPL-02] la publication (immediate_sync=1 + allow_anonymous=1) et le backlog
+-- sont créés par tests/mssql/seed-repl.sql, exécuté APRÈS ce fichier sur une
+-- NOUVELLE connexion : sp_replicationdboption n'est pas visible par
+-- sp_addpublication dans la même session sqlcmd (métadonnées en cache).
+GO
+
+-- =============================================================================
 -- FIN DU SEED
 -- Résumé des faiblesses plantées :
 --   SEC-01 : sa activé
@@ -710,7 +818,10 @@ GO
 --   ADR-01 : base ADR avec PVS mesurable (blitz_adr_db, versions hors ligne)
 --   ADR-03 : CDC + ADR sur la même base (blitz_cdc_adr_db)
 --   ADR-04 : nombre de VLF très élevé (blitz_vlf_db, > 100 VLFs)
+--   REPL-01 : backlog de commandes non livrées (blitz_repl_db, MSdistribution_status)
+--   REPL-02 : publication immediate_sync=1 + allow_anonymous=1 (blitz_pub)
 -- =============================================================================
-PRINT 'seed-ALL.sql terminé — 4 faiblesses L11.1 plantées (ADR/PVS/CDC/VLF)' +
+PRINT 'seed-ALL.sql terminé — 4 faiblesses L11.1 (ADR/PVS/CDC/VLF)' +
+      ' + 2 faiblesses L11.2 (réplication)' +
       ' + faiblesses des sections 1-11';
 GO

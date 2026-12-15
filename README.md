@@ -40,6 +40,19 @@ stability and security, without extracting application data.
   The ADR/PVS family is collected **conditionally**: on SQL Server < 2019 the
   section is declared absent (`_present: false`) rather than emitting an empty
   document.
+- **Always On advanced / Contained AG**: `hadr/replica_states.json` carries the
+  synchronization queues (`log_send_queue_size`, `redo_queue_size`, `redo_rate`,
+  `log_send_rate`) and `low_water_mark_for_ghosts` (probed; SQL 2019+);
+  `hadr/ag_topology.json` exposes `is_contained` (Contained AG, probed; SQL
+  2022+).
+- **Replication**: collected only when a distribution database exists. The
+  `repl/` family holds publications (`immediate_sync`, `allow_anonymous`),
+  the distribution backlog (`MSdistribution_status.UndelivCmdsInDistDB`),
+  pending published transactions (`MSrepl_transactions`), replication agents,
+  and large-batch sizes from `MSrepl_commands`. **Only the byte size**
+  (`DATALENGTH(command)`) of replicated commands is exported — never the binary
+  `command` stream itself, which carries replicated row data. Without a
+  distribution database the family is declared absent (`_present: false`).
 - **Schema DDL**: one schema dump per database.
 
 ## What does not leave the server

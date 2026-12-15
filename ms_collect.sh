@@ -142,7 +142,7 @@ if [[ -z "$OUTPUT_DIR" ]]; then
   OUTPUT_DIR="${PWD}/mssql_audit_${INSTANCE_TAG}_${TIMESTAMP}"
 fi
 
-mkdir -p "${OUTPUT_DIR}/instance" "${OUTPUT_DIR}/backup" "${OUTPUT_DIR}/agent" "${OUTPUT_DIR}/hadr"
+mkdir -p "${OUTPUT_DIR}/instance" "${OUTPUT_DIR}/backup" "${OUTPUT_DIR}/agent" "${OUTPUT_DIR}/hadr" "${OUTPUT_DIR}/repl"
 # NB : les fichiers per-db (catalog_db_*, stat_db_*) vont à LA RACINE du bundle
 # (convention battle-test.sh : PERDB_REQUIRED cherche catalog_db_<db>.json et stat_db_<db>.json
 #  directement dans le répertoire du bundle)
@@ -964,6 +964,12 @@ if [[ "$HADR_ENABLED" == "1" ]]; then
       SET @ag_extra += N', ag.basic_features';
   ELSE
       SET @ag_extra += N', CAST(NULL AS BIT) AS basic_features';
+  -- is_contained (L11.2) : AG contenue (SQL 2022+). Sondée : une colonne absente
+  -- (SQL 2017/2019) est substituée par NULL, jamais citée en dur.
+  IF COL_LENGTH('sys.availability_groups','is_contained') IS NOT NULL
+      SET @ag_extra += N', ag.is_contained';
+  ELSE
+      SET @ag_extra += N', CAST(NULL AS BIT) AS is_contained';
 
   DECLARE @ar_extra NVARCHAR(MAX) = N'';
   IF COL_LENGTH('sys.availability_replicas','seeding_mode_desc') IS NOT NULL
@@ -1058,6 +1064,11 @@ if [[ "$HADR_ENABLED" == "1" ]]; then
   DECLARE @suspend_reason_expr NVARCHAR(128) =
       CASE WHEN COL_LENGTH('sys.dm_hadr_database_replica_states','suspend_reason_desc') IS NOT NULL
            THEN N'rs.suspend_reason_desc' ELSE N'CAST(NULL AS NVARCHAR(60))' END;
+  -- low_water_mark_for_ghosts (L11.2) : LSN du fantôme le plus ancien retenu ;
+  -- figé (valeur inchangée) il signale une purge bloquée (redo arriéré). Sondé.
+  DECLARE @lwm_ghosts_expr NVARCHAR(128) =
+      CASE WHEN COL_LENGTH('sys.dm_hadr_database_replica_states','low_water_mark_for_ghosts') IS NOT NULL
+           THEN N'rs.low_water_mark_for_ghosts' ELSE N'CAST(NULL AS NUMERIC(25,0))' END;
 
   DECLARE @sql NVARCHAR(MAX) = N'
   SELECT ISNULL((
@@ -1072,6 +1083,7 @@ if [[ "$HADR_ENABLED" == "1" ]]; then
           ' + @send_rate_expr + N' AS log_send_rate,
           rs.redo_queue_size,
           rs.redo_rate,
+          ' + @lwm_ghosts_expr + N' AS low_water_mark_for_ghosts,
           rs.last_commit_time,
           rs.is_suspended,
           ' + @suspend_reason_expr + N' AS suspend_reason_desc,
@@ -1136,6 +1148,130 @@ else
   FOR JSON PATH
   ), '[]');
   " "${OUTPUT_DIR}/hadr/mirroring.json"
+fi
+
+# ---------------------------------------------------------------------------
+# RÉPLICATION (L11.2) — distribution, backlog, immediate_sync, gros lots
+#  Collectée seulement si une base de distribution existe (réplication
+#  configurée). Sinon la famille est DÉCLARÉE absente (_present: false) avec
+#  un motif mesuré : les contrôles REPL-* sont alors NA motivé, jamais PASS.
+#  ZERO-KNOWLEDGE : la colonne distribution.dbo.MSrepl_commands.command est un
+#  flux binaire propriétaire (contient les données répliquées) — JAMAIS
+#  exportée. On ne mesure que la TAILLE (DATALENGTH) et le nombre de lignes.
+# ---------------------------------------------------------------------------
+_step "Phase 8b : Réplication (distribution)"
+
+REPL_DIST_DB="$(_sqlcmd_val "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.databases WHERE name = N'distribution') THEN 1 ELSE 0 END;")"
+REPL_PUBLISHED="$(_sqlcmd_val "SELECT COUNT(*) FROM sys.databases WHERE is_published = 1;")"
+
+if [[ "$REPL_DIST_DB" == "1" ]]; then
+  _ok "Base de distribution détectée — collecte réplication"
+
+  # Publications : immediate_sync / allow_anonymous / statut / type.
+  _sqlcmd_json "
+  SET NOCOUNT ON;
+  SELECT ISNULL((
+  SELECT
+      p.publisher_db,
+      p.publication,
+      p.publication_type,
+      p.immediate_sync,
+      p.allow_anonymous,
+      p.allow_push,
+      p.allow_pull,
+      p.independent_agent,
+      p.sync_method,
+      p.retention,
+      (SELECT COUNT(*) FROM dbo.MSarticles a WHERE a.publication_id = p.publication_id) AS article_count
+  FROM dbo.MSpublications p
+  ORDER BY p.publisher_db, p.publication
+  FOR JSON PATH
+  ), '[]');
+  " "${OUTPUT_DIR}/repl/publications.json" "distribution"
+
+  # Backlog par article : UndelivCmdsInDistDB (commandes non livrées au
+  # abonné), DelivCmdsInDistDB (déjà livrées). MSdistribution_status est une
+  # vue de synthèse du travail en attente dans la base de distribution.
+  _sqlcmd_json "
+  SET NOCOUNT ON;
+  SELECT ISNULL((
+  SELECT
+      s.agent_id,
+      s.article_id,
+      s.UndelivCmdsInDistDB,
+      s.DelivCmdsInDistDB
+  FROM dbo.MSdistribution_status s
+  ORDER BY s.UndelivCmdsInDistDB DESC, s.agent_id, s.article_id
+  FOR JSON PATH
+  ), '[]');
+  " "${OUTPUT_DIR}/repl/distribution_status.json" "distribution"
+
+  # Gros lots : comptage des commandes répliquées par taille (DATALENGTH du
+  # flux binaire) — le contenu lui-même ne quitte JAMAIS le serveur.
+  _sqlcmd_json "
+  SET NOCOUNT ON;
+  SELECT ISNULL((
+  SELECT
+      COUNT(*) AS command_count,
+      SUM(CASE WHEN DATALENGTH([command]) >= 65536 THEN 1 ELSE 0 END) AS large_command_count,
+      MAX(DATALENGTH([command])) AS max_command_bytes,
+      SUM(CASE WHEN partial_command = 1 THEN 1 ELSE 0 END) AS partial_command_count
+  FROM dbo.MSrepl_commands
+  FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+  ), '{}');
+  " "${OUTPUT_DIR}/repl/commands.json" "distribution"
+
+  # Transactions en attente de distribution (MSrepl_transactions) : profondeur
+  # de la file du Log Reader (retard de lecture du journal publié).
+  _sqlcmd_json "
+  SET NOCOUNT ON;
+  SELECT ISNULL((
+  SELECT
+      publisher_database_id,
+      COUNT(*) AS pending_transactions,
+      DATEDIFF(SECOND, MIN(entry_time), GETDATE()) AS oldest_pending_seconds
+  FROM dbo.MSrepl_transactions
+  GROUP BY publisher_database_id
+  FOR JSON PATH
+  ), '[]');
+  " "${OUTPUT_DIR}/repl/pending_transactions.json" "distribution"
+
+  # Statut du Log Reader / Distribution agent (dernier message, durée).
+  _sqlcmd_json "
+  SET NOCOUNT ON;
+  SELECT ISNULL((
+  SELECT
+      a.name AS agent_name,
+      a.publisher_db,
+      a.publication,
+      a.subscriber_db,
+      a.subscription_type,
+      a.agent_type,
+      h.[time] AS last_time,
+      h.duration AS last_duration,
+      h.comments AS last_comments,
+      h.error_id AS last_error_id
+  FROM dbo.MSdistribution_agents a
+  LEFT JOIN dbo.MSdistribution_history h
+      ON h.agent_id = a.id
+     AND h.[time] = (SELECT MAX(h2.[time]) FROM dbo.MSdistribution_history h2 WHERE h2.agent_id = a.id)
+  ORDER BY a.name
+  FOR JSON PATH, INCLUDE_NULL_VALUES
+  ), '[]');
+  " "${OUTPUT_DIR}/repl/agents.json" "distribution"
+
+  _ok "Réplication collectée"
+else
+  if [[ "$REPL_PUBLISHED" == "0" ]]; then
+    printf '{"_family":"replication","_present":false,"_reason":"aucune base de distribution : réplication non configurée"}' > "${OUTPUT_DIR}/repl/publications.json"
+  else
+    printf '{"_family":"replication","_present":false,"_reason":"base publiée mais distribution absente (configuration incomplète)"}' > "${OUTPUT_DIR}/repl/publications.json"
+  fi
+  printf '{"_family":"replication","_present":false,"_reason":"replication_non_configuree"}' > "${OUTPUT_DIR}/repl/distribution_status.json"
+  printf '{"_family":"replication","_present":false,"_reason":"replication_non_configuree"}' > "${OUTPUT_DIR}/repl/commands.json"
+  printf '{"_family":"replication","_present":false,"_reason":"replication_non_configuree"}' > "${OUTPUT_DIR}/repl/pending_transactions.json"
+  printf '{"_family":"replication","_present":false,"_reason":"replication_non_configuree"}' > "${OUTPUT_DIR}/repl/agents.json"
+  _info "Réplication non configurée — famille déclarée absente"
 fi
 
 # ---------------------------------------------------------------------------

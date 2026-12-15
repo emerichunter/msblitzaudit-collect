@@ -830,6 +830,262 @@ def check_ag06(bundle):
 
 
 # ---------------------------------------------------------------------------
+# Familles L11.2 : AG avancé (files de synchro / low-water mark / Parallel Redo)
+# et réplication transactionnelle.
+# Polarité alignée sur les contrôles AG-01..06 (« sain ») : True quand l'état est
+# sain (aucun anti-pattern), False quand l'anti-pattern est mesuré. Sur une
+# famille absente, None -> NA conditionnel motivé (AG) ou NA famille (REPL).
+# Seuils documentés (mesurés sur bundle de référence SQL 2022) :
+#   * AG-07 : file d'envoi (log_send_queue_size) OU file de redo (redo_queue_size)
+#             > 102400 Ko (100 Mo), OU retard secondaire (secondary_lag_seconds)
+#             > 60 s : la base secondaire prend du retard sur le primaire.
+#   * AG-08 : low_water_mark_for_ghosts figé — un réplica secondaire retient un
+#             LWM de fantômes strictement inférieur au LWM maximal observé sur la
+#             même base (ghost cleanup retenu par un lecteur secondaire).
+#   * AG-09 : attentes Parallel Redo (PARALLEL_REDO_*, DIRTY_PAGE_TABLE_LOCK,
+#             DPT_ENTRY_LOCK) cumulées > 10 % du wait_time_ms total.
+#   * REPL-01 : backlog de distribution — UndelivCmdsInDistDB > 10000 commandes,
+#               ou transactions publiées en attente de lecture depuis > 900 s.
+#   * REPL-02 : publication en immediate_sync = 1 ET allow_anonymous = 1.
+# ---------------------------------------------------------------------------
+
+AG_SEND_QUEUE_KB_MAX = 102400       # 100 Mo
+AG_REDO_QUEUE_KB_MAX = 102400       # 100 Mo
+AG_LAG_SECONDS_MAX = 60
+AG_PARALLEL_REDO_SHARE = 0.10
+
+REPL_BACKLOG_CMDS_MAX = 10000
+REPL_PENDING_SECONDS_MAX = 900
+
+# Attentes Parallel Redo ciblées par AG-09.
+PARALLEL_REDO_EXACT = frozenset({
+    "PARALLEL_REDO_TRAN_TURN",
+    "DIRTY_PAGE_TABLE_LOCK",
+    "DPT_ENTRY_LOCK",
+})
+PARALLEL_REDO_PREFIXES = ("PARALLEL_REDO_",)
+
+
+def is_parallel_redo_wait(wait_type):
+    """Vrai si l'attente appartient aux familles Parallel Redo surveillées."""
+    name = str(wait_type or "").upper()
+    return name in PARALLEL_REDO_EXACT or name.startswith(PARALLEL_REDO_PREFIXES)
+
+
+def check_ag07(bundle):
+    """AG-07 : file de synchronisation ou retard secondaire au-delà du seuil.
+
+    Polarité « sain » : True quand aucune file d'envoi / de redo n'excède le
+    seuil et qu'aucun secondaire n'accuse un retard > AG_LAG_SECONDS_MAX.
+    NA conditionnel si le bundle ne mesure aucune AG.
+    """
+    rows, err = ag_replica_rows(bundle)
+    if err:
+        return False, err
+    if not rows:
+        return False, "hadr/replica_states.json ne contient aucune ligne"
+    problems = []
+    measured = 0
+    for row in rows:
+        name = row.get("replica_server_name") or "?"
+        database = row.get("database_name") or "?"
+        send = as_int(row.get("log_send_queue_size"))
+        redo = as_int(row.get("redo_queue_size"))
+        lag = as_int(row.get("secondary_lag_seconds"))
+        if send is not None or redo is not None or lag is not None:
+            measured += 1
+        if send is not None and send > AG_SEND_QUEUE_KB_MAX:
+            problems.append(f"{name}/{database} log_send_queue_size={send} Ko")
+        if redo is not None and redo > AG_REDO_QUEUE_KB_MAX:
+            problems.append(f"{name}/{database} redo_queue_size={redo} Ko")
+        if lag is not None and lag > AG_LAG_SECONDS_MAX:
+            problems.append(f"{name}/{database} secondary_lag_seconds={lag}")
+    if measured == 0:
+        return None, (
+            "files de synchronisation non mesurées (colonnes absentes de ce "
+            "schéma de bundle)"
+        )
+    detail = (
+        f"{len(rows)} état(s) de base ; files <= {AG_SEND_QUEUE_KB_MAX} Ko et "
+        f"retard <= {AG_LAG_SECONDS_MAX} s"
+        if not problems
+        else "retard de synchronisation : " + "; ".join(problems)
+    )
+    return not problems, detail
+
+
+def check_ag08(bundle):
+    """AG-08 : low_water_mark_for_ghosts figé par un réplica secondaire.
+
+    Un réplica secondaire retient la purge des fantômes d'un primaire quand son
+    `low_water_mark_for_ghosts` reste strictement inférieur au LWM maximal
+    observé sur la même base (le secondaire pin un fantôme plus ancien).
+    Polarité « sain » : True quand tous les réplicas d'une base partagent le LWM
+    maximal (ou quand la colonne n'est pas mesurée).
+    """
+    rows, err = ag_replica_rows(bundle)
+    if err:
+        return False, err
+    if not rows:
+        return False, "hadr/replica_states.json ne contient aucune ligne"
+    # Regroupe les LWM par (ag_name, database_name).
+    by_db = {}
+    any_measured = False
+    for row in rows:
+        lwm = as_int(row.get("low_water_mark_for_ghosts"))
+        if lwm is None:
+            continue
+        any_measured = True
+        key = (row.get("ag_name") or "?", row.get("database_name") or "?")
+        by_db.setdefault(key, []).append((row.get("replica_server_name") or "?", lwm))
+    if not any_measured:
+        return None, (
+            "low_water_mark_for_ghosts non mesuré (colonne absente de ce schéma "
+            "de bundle)"
+        )
+    problems = []
+    for (ag_name, database), entries in by_db.items():
+        max_lwm = max(lwm for _name, lwm in entries)
+        for name, lwm in entries:
+            if lwm < max_lwm:
+                problems.append(f"{name}/{database} LWM={lwm} < max={max_lwm}")
+    detail = (
+        f"{len(by_db)} base(s) mesurée(s) ; low_water_mark_for_ghosts homogène "
+        "sur chaque base"
+        if not problems
+        else "ghost cleanup retenu par un secondaire : " + "; ".join(problems)
+    )
+    return not problems, detail
+
+
+def check_ag09(bundle):
+    """AG-09 : attentes Parallel Redo significatives (redo secondaire en retard).
+
+    Polarité « sain » : True quand les attentes Parallel Redo ciblées
+    (PARALLEL_REDO_*, DIRTY_PAGE_TABLE_LOCK, DPT_ENTRY_LOCK) cumulées restent
+    <= AG_PARALLEL_REDO_SHARE du wait_time_ms total. NA famille si wait_stats
+    absent.
+    """
+    data, reason = measured_family(bundle, "instance/wait_stats.json")
+    if reason:
+        return None, reason
+    rows = rows_of(data)
+    total = sum(as_float(r.get("wait_time_ms")) for r in rows)
+    if not rows or total <= 0:
+        return True, "0 attente mesurée (famille vide)"
+    targeted = [r for r in rows if is_parallel_redo_wait(r.get("wait_type"))]
+    targeted_ms = sum(as_float(r.get("wait_time_ms")) for r in targeted)
+    share = targeted_ms / total
+    top = sorted(targeted, key=lambda r: as_float(r.get("wait_time_ms")), reverse=True)[:3]
+    sample = ", ".join(
+        f"{r.get('wait_type')}={as_float(r.get('wait_time_ms')):.0f}ms" for r in top
+    ) or "aucune"
+    detail = (
+        f"Parallel Redo={targeted_ms:.0f} ms ({share:.1%}) sur {total:.0f} ms ; "
+        f"seuil {AG_PARALLEL_REDO_SHARE:.0%} ; top: {sample}"
+    )
+    return share <= AG_PARALLEL_REDO_SHARE, detail
+
+
+# ---------------------------------------------------------------------------
+# Réplication transactionnelle (L11.2). Famille `replication` : publications,
+# backlog (MSdistribution_status), transactions publiées en attente, gros lots
+# (MSrepl_commands). Absente si aucune base de distribution -> NA famille.
+# ---------------------------------------------------------------------------
+
+def repl_publications(bundle):
+    """Charge repl/publications.json -> (lignes, raison_absence)."""
+    data, reason = measured_family(bundle, "repl/publications.json")
+    if reason:
+        return None, reason
+    return rows_of(data), None
+
+
+def repl_distribution_status(bundle):
+    """Charge repl/distribution_status.json -> (lignes, raison_absence)."""
+    data, reason = measured_family(bundle, "repl/distribution_status.json")
+    if reason:
+        return None, reason
+    return rows_of(data), None
+
+
+def repl_pending_transactions(bundle):
+    """Charge repl/pending_transactions.json -> (lignes, raison_absence)."""
+    data, reason = measured_family(bundle, "repl/pending_transactions.json")
+    if reason:
+        return None, reason
+    return rows_of(data), None
+
+
+def check_repl01(bundle):
+    """REPL-01 : backlog de distribution (commandes non livrées / journal lu en retard).
+
+    Polarité « détection » (comme PERF/SEC/ADR-03) : renvoie True quand
+    l'anti-pattern est mesuré (backlog > REPL_BACKLOG_CMDS_MAX ou transaction
+    publiée en attente > REPL_PENDING_SECONDS_MAX), False sinon. NA famille si
+    réplication non configurée.
+    """
+    status, reason = repl_distribution_status(bundle)
+    if reason:
+        return None, reason
+    pending, pending_reason = repl_pending_transactions(bundle)
+    hits = []
+    for row in status:
+        undeliv = as_int(row.get("UndelivCmdsInDistDB")) or 0
+        if undeliv > REPL_BACKLOG_CMDS_MAX:
+            hits.append(
+                f"agent={row.get('agent_id')} article={row.get('article_id')} "
+                f"UndelivCmdsInDistDB={undeliv}"
+            )
+    if pending is not None:
+        for row in pending:
+            oldest = as_int(row.get("oldest_pending_seconds")) or 0
+            if oldest > REPL_PENDING_SECONDS_MAX:
+                hits.append(
+                    f"pub_db={row.get('publisher_database_id')} "
+                    f"pending={row.get('pending_transactions')} "
+                    f"oldest={oldest}s"
+                )
+    if hits:
+        return True, (
+            f"{len(hits)} file(s) de distribution en retard "
+            f"(> {REPL_BACKLOG_CMDS_MAX} commandes ou > {REPL_PENDING_SECONDS_MAX} s) : "
+            + "; ".join(hits[:3])
+        )
+    return False, (
+        f"{len(status)} article(s) ; backlog <= {REPL_BACKLOG_CMDS_MAX} commandes "
+        f"et attente <= {REPL_PENDING_SECONDS_MAX} s"
+    )
+
+
+def check_repl02(bundle):
+    """REPL-02 : publication en immediate_sync + allow_anonymous (surface).
+
+    Polarité « détection » : renvoie True quand une publication combine
+    immediate_sync = 1 ET allow_anonymous = 1, False sinon. NA famille si
+    réplication non configurée.
+    """
+    rows, reason = repl_publications(bundle)
+    if reason:
+        return None, reason
+    hits = []
+    for row in rows:
+        if row.get("immediate_sync") and row.get("allow_anonymous"):
+            hits.append(
+                f"{row.get('publisher_db')}/{row.get('publication')} "
+                "immediate_sync=1 allow_anonymous=1"
+            )
+    if hits:
+        return True, (
+            f"{len(hits)} publication(s) en immediate_sync + allow_anonymous : "
+            + "; ".join(hits[:3])
+        )
+    return False, (
+        f"{len(rows)} publication(s) ; aucune en immediate_sync + allow_anonymous"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Familles L4 : attentes, mémoire, sauvegardes, intégrité, Agent.
 # Polarité : ces contrôles renvoient True quand l'état mesuré est sain (aucun
 # anti-pattern) et False quand l'anti-pattern est mesuré. Sur une famille
@@ -1341,6 +1597,11 @@ CHECKS = {
     "AG-04": check_ag04,
     "AG-05": check_ag05,
     "AG-06": check_ag06,
+    "AG-07": check_ag07,
+    "AG-08": check_ag08,
+    "AG-09": check_ag09,
+    "REPL-01": check_repl01,
+    "REPL-02": check_repl02,
     "PLAN-01": check_plan01,
     "PLAN-02": check_plan02,
     "PLAN-03": check_plan03,
@@ -1356,7 +1617,9 @@ CHECKS = {
 # Contrôles conditionnels : évalués seulement quand une availability group est
 # réellement mesurée. Sur une instance sans AG ils sont NA (et n'entrent pas
 # dans le compteur « ignorés », qui reste le reflet des NA statiques d'expected).
-AG_CHECK_IDS = frozenset({"AG-01", "AG-02", "AG-03", "AG-04", "AG-05", "AG-06"})
+AG_CHECK_IDS = frozenset({
+    "AG-01", "AG-02", "AG-03", "AG-04", "AG-05", "AG-06", "AG-07", "AG-08",
+})
 
 # Contrôles des familles plans/histogrammes : absents d'un bundle ancien, ils
 # sont NA « famille » et n'entrent ni dans « ignorés » ni dans « NA conditionnel ».
@@ -1368,6 +1631,11 @@ PLAN_STAT_IDS = frozenset({
 # DMV PVS) ou d'un bundle ancien sans la section vlf enrichie, ils sont NA
 # « famille » — même traitement que les plans/histogrammes.
 ADR_FAMILY_IDS = frozenset({"ADR-01", "ADR-02", "ADR-03", "ADR-04"})
+
+# Contrôles de la famille réplication (L11.2) : NA « famille » quand aucune base
+# de distribution n'est présente (réplication non configurée) — jamais PASS
+# silencieux. AG-09 dépend de la famille wait_stats (NA famille si absente).
+REPL_FAMILY_IDS = frozenset({"REPL-01", "REPL-02"})
 
 
 def read_expected(path):
@@ -1449,7 +1717,8 @@ def main(argv=None):
 
         found, detail = check(bundle)
         if found is None:
-            if check_id in PLAN_STAT_IDS or check_id in ADR_FAMILY_IDS:
+            if (check_id in PLAN_STAT_IDS or check_id in ADR_FAMILY_IDS
+                    or check_id in REPL_FAMILY_IDS):
                 family_na += 1
                 if not args.quiet:
                     print(
