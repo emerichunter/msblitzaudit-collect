@@ -58,8 +58,9 @@ export MSSQL_PWD='...'
 ```
 
 Use `--database appdb` for a single database, `--output-dir` to choose the
-destination, `--no-schema-dump` to skip the DDL export. `--help` lists every
-option.
+destination, `--no-schema-dump` to skip the DDL export, and
+`--read-only-intent` when the target is a readable Always On secondary replica
+(connects with `ApplicationIntent=ReadOnly`). `--help` lists every option.
 
 ## Quick start: Windows
 
