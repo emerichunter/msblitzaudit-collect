@@ -546,6 +546,14 @@ GO
 SELECT COUNT(*) AS sentinel_count FROM dbo.big_orders WHERE pad = N'SENTINEL_PLANXML_DO_NOT_LEAK_9f3c';
 GO
 
+-- Requete sentinelle L10 (litteral + nombre) : aucune trace ne doit rester dans
+-- le bundle. query_text_normalized doit montrer « ? » a la place du litteral
+-- 'BLITZ-SECRET-987654' et du nombre 987654321 (zero-knowledge).
+SELECT COUNT(*) AS sentinel_count_l10
+FROM dbo.big_orders
+WHERE pad = N'BLITZ-SECRET-987654' AND amount = 987654321 AND customer_id = 987654321;
+GO
+
 -- Relit les stats perimees pour figer le plan avant collecte
 EXEC sp_executesql N'SELECT id, payload FROM dbo.stats_gap WITH (INDEX(ix_stats_gap_bucket), FORCESEEK) WHERE bucket = @b;',
      N'@b int', @b = 1;

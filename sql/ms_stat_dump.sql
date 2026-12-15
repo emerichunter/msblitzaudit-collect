@@ -18,58 +18,126 @@ GO
 -- Section 9 : plan_summary_top30 — top 30 plans du cache pour la base courante
 -- (XQuery sur sys.dm_exec_query_plan ; filtre base via dm_exec_plan_attributes)
 -- Un seul JSON, tableau vide si aucun plan.
+--
+-- ZERO-KNOWLEDGE : query_text_normalized est calculé côté serveur (littéraux
+-- chaîne/numériques -> « ? », commentaires retirés, espaces condensés,
+-- troncature 1200). Aucun objet permanent : tables temporaires de session.
 -- ---------------------------------------------------------------------------
 IF OBJECT_ID('tempdb..#blitz_ops') IS NOT NULL DROP TABLE #blitz_ops;
+IF OBJECT_ID('tempdb..#blitz_rank30') IS NOT NULL DROP TABLE #blitz_rank30;
+IF OBJECT_ID('tempdb..#blitz_qnorm') IS NOT NULL DROP TABLE #blitz_qnorm;
 GO
-WITH ranked AS (
-  SELECT TOP (30)
-    qs.plan_handle,
-    qp.query_plan
-  FROM sys.dm_exec_query_stats qs
-  OUTER APPLY sys.dm_exec_query_plan(qs.plan_handle) qp
-  OUTER APPLY sys.dm_exec_sql_text(qs.sql_handle) st
-  OUTER APPLY (
-    SELECT CAST(value AS int) AS dbid
-    FROM sys.dm_exec_plan_attributes(qs.plan_handle)
-    WHERE attribute = 'dbid'
-  ) pa
-  WHERE qp.query_plan IS NOT NULL
-    AND pa.dbid = DB_ID()
-    AND (st.text IS NULL OR st.text NOT LIKE '%sys.%')
-  ORDER BY (qs.total_worker_time + qs.total_elapsed_time) DESC
-)
+SELECT TOP (30)
+  ROW_NUMBER() OVER (ORDER BY (qs.total_worker_time + qs.total_elapsed_time) DESC) AS rid,
+  qs.plan_handle,
+  qs.query_hash,
+  qs.query_plan_hash,
+  qs.execution_count,
+  qs.total_worker_time,
+  qs.total_elapsed_time,
+  qs.total_logical_reads,
+  qs.total_rows,
+  qs.total_spills,
+  qp.query_plan,
+  st.text AS sql_text
+INTO #blitz_rank30
+FROM sys.dm_exec_query_stats qs
+OUTER APPLY sys.dm_exec_query_plan(qs.plan_handle) qp
+OUTER APPLY sys.dm_exec_sql_text(qs.sql_handle) st
+OUTER APPLY (
+  SELECT CAST(value AS int) AS dbid
+  FROM sys.dm_exec_plan_attributes(qs.plan_handle)
+  WHERE attribute = 'dbid'
+) pa
+WHERE qp.query_plan IS NOT NULL
+  AND pa.dbid = DB_ID()
+  AND (st.text IS NULL OR st.text NOT LIKE '%sys.%')
+ORDER BY (qs.total_worker_time + qs.total_elapsed_time) DESC;
+GO
 SELECT r.plan_handle, x.physical_op, COUNT_BIG(*) AS occurrences
 INTO #blitz_ops
-FROM ranked r
+FROM #blitz_rank30 r
 CROSS APPLY r.query_plan.nodes('//*:RelOp') AS n(op)
 CROSS APPLY (SELECT op.value('@PhysicalOp', 'nvarchar(120)') AS physical_op) x
 GROUP BY r.plan_handle, x.physical_op;
 GO
-WITH ranked AS (
-  SELECT TOP (30)
-    qs.plan_handle,
-    qs.query_hash,
-    qs.query_plan_hash,
-    qs.execution_count,
-    qs.total_worker_time,
-    qs.total_elapsed_time,
-    qs.total_logical_reads,
-    qs.total_rows,
-    qs.total_spills,
-    qp.query_plan
-  FROM sys.dm_exec_query_stats qs
-  OUTER APPLY sys.dm_exec_query_plan(qs.plan_handle) qp
-  OUTER APPLY sys.dm_exec_sql_text(qs.sql_handle) st
-  OUTER APPLY (
-    SELECT CAST(value AS int) AS dbid
-    FROM sys.dm_exec_plan_attributes(qs.plan_handle)
-    WHERE attribute = 'dbid'
-  ) pa
-  WHERE qp.query_plan IS NOT NULL
-    AND pa.dbid = DB_ID()
-    AND (st.text IS NULL OR st.text NOT LIKE '%sys.%')
-  ORDER BY (qs.total_worker_time + qs.total_elapsed_time) DESC
-)
+-- Normalisation du texte de requête (zero-knowledge), côté serveur, T-SQL pur.
+-- Balayage par délimiteurs (CHARINDEX) ; aucun objet permanent.
+CREATE TABLE #blitz_qnorm (rid int NOT NULL PRIMARY KEY,
+                           query_text_normalized nvarchar(max) NULL);
+DECLARE @rid int, @raw nvarchar(max), @s nvarchar(max), @out nvarchar(max);
+DECLARE @p int, @q int, @best int, @kind char(2);
+DECLARE @sq int, @lc int, @bc int;
+DECLARE @fin nvarchar(max), @i int, @ch nchar(1), @prev nchar(1), @identrun bit;
+DECLARE cur CURSOR LOCAL FAST_FORWARD FOR
+  SELECT rid, LEFT(ISNULL(sql_text, N''), 1200) FROM #blitz_rank30;
+OPEN cur;
+FETCH NEXT FROM cur INTO @rid, @raw;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+  SET @s = @raw; SET @out = N'';
+  WHILE @s IS NOT NULL AND LEN(@s) > 0
+  BEGIN
+    SET @sq = CHARINDEX(N'''', @s);
+    SET @lc = CHARINDEX(N'--', @s);
+    SET @bc = CHARINDEX(N'/*', @s);
+    SET @best = 0; SET @kind = '';
+    IF @sq > 0 AND (@best = 0 OR @sq < @best) SELECT @best = @sq, @kind = 'sq';
+    IF @lc > 0 AND (@best = 0 OR @lc < @best) SELECT @best = @lc, @kind = 'lc';
+    IF @bc > 0 AND (@best = 0 OR @bc < @best) SELECT @best = @bc, @kind = 'bc';
+    IF @best = 0 BEGIN SET @out = @out + @s; SET @s = N''; BREAK; END
+    SET @out = @out + LEFT(@s, @best - 1);
+    IF @kind = 'sq'
+    BEGIN
+      SET @p = @best + 1; SET @q = -1;
+      WHILE @p <= LEN(@s)
+      BEGIN
+        IF SUBSTRING(@s, @p, 1) = N''''
+        BEGIN
+          IF SUBSTRING(@s, @p + 1, 1) = N'''' SET @p = @p + 2
+          ELSE BEGIN SET @q = @p; BREAK; END
+        END ELSE SET @p = @p + 1;
+      END
+      SET @out = @out + N'?';
+      IF @q = -1 SET @s = N'' ELSE SET @s = SUBSTRING(@s, @q + 1, LEN(@s));
+    END
+    ELSE IF @kind = 'lc'
+    BEGIN
+      SET @p = CHARINDEX(NCHAR(10), @s, @best + 2);
+      IF @p = 0 SET @s = N'' ELSE SET @s = SUBSTRING(@s, @p, LEN(@s));
+    END
+    ELSE
+    BEGIN
+      SET @p = CHARINDEX(N'*/', @s, @best + 2);
+      IF @p = 0 SET @s = N'' ELSE SET @s = SUBSTRING(@s, @p + 2, LEN(@s));
+    END
+  END
+  SET @fin = N''; SET @i = 1; SET @prev = '';
+  WHILE @i <= LEN(@out)
+  BEGIN
+    SET @ch = SUBSTRING(@out, @i, 1);
+    IF @ch IN (CHAR(9), CHAR(10), CHAR(13), NCHAR(32))
+      BEGIN
+        IF LEN(@fin) > 0 AND RIGHT(@fin, 1) <> N' ' SET @fin = @fin + N' ';
+        SET @identrun = 0;
+      END
+    ELSE IF @ch LIKE N'[0-9]'
+      BEGIN
+        IF @prev LIKE N'[A-Za-z_]' BEGIN SET @fin = @fin + @ch; SET @identrun = 1; END
+        ELSE IF @prev LIKE N'[0-9]' AND @identrun = 1 SET @fin = @fin + @ch;
+        ELSE IF @prev NOT LIKE N'[0-9]' BEGIN SET @fin = @fin + N'?'; SET @identrun = 0; END
+      END
+    ELSE BEGIN SET @fin = @fin + @ch; SET @identrun = 0; END
+    SET @prev = @ch;
+    SET @i = @i + 1;
+  END
+  SET @fin = LTRIM(RTRIM(@fin));
+  IF LEN(@fin) > 1200 SET @fin = LEFT(@fin, 1200) + N'...[truncated]';
+  INSERT INTO #blitz_qnorm (rid, query_text_normalized) VALUES (@rid, @fin);
+  FETCH NEXT FROM cur INTO @rid, @raw;
+END
+CLOSE cur; DEALLOCATE cur;
+GO
 SELECT ISNULL((
   SELECT
     CONVERT(VARCHAR(16), query_hash, 2) AS query_hash,
@@ -87,18 +155,22 @@ SELECT ISNULL((
     CAST(query_plan.exist('//*:RelOp[@PhysicalOp="Hash Match"]') AS BIT) AS has_hash_match,
     CAST(query_plan.exist('//*:RelOp[@PhysicalOp="Nested Loops"]') AS BIT) AS has_nested_loops,
     total_spills,
+    (SELECT qn.query_text_normalized FROM #blitz_qnorm qn
+      WHERE qn.rid = ranked.rid) AS query_text_normalized,
     JSON_QUERY(ISNULL((
       SELECT '{' + STRING_AGG('"' + STRING_ESCAPE(o.physical_op, 'json') + '":' + CAST(o.occurrences AS varchar(20)), ',')
              WITHIN GROUP (ORDER BY o.physical_op) + '}'
       FROM #blitz_ops o
       WHERE o.plan_handle = ranked.plan_handle
     ), '{}')) AS operator_counts
-  FROM ranked
+  FROM #blitz_rank30 ranked
   ORDER BY (total_worker_time + total_elapsed_time) DESC
   FOR JSON PATH
 ), '[]') AS sections;
 GO
+DROP TABLE #blitz_rank30;
 DROP TABLE #blitz_ops;
+DROP TABLE #blitz_qnorm;
 GO
 GO
 
@@ -299,6 +371,7 @@ GO
 -- ============================================================
 -- §7 : QUERY STORE — top requêtes par durée moyenne (texte→SHA-256)
 --  Famille absente si Query Store off ou absent (pre-2016)
+--  ZERO-KNOWLEDGE : texte normalisé côté serveur (littéraux -> « ? »).
 -- ============================================================
 IF OBJECT_ID('sys.query_store_runtime_stats') IS NOT NULL
    AND EXISTS (
@@ -306,12 +379,98 @@ IF OBJECT_ID('sys.query_store_runtime_stats') IS NOT NULL
        WHERE actual_state_desc = 'READ_WRITE'
    )
 BEGIN
+-- Normalisation du texte Query Store (top 50 par durée) — tables temporaires.
+IF OBJECT_ID('tempdb..#blitz_qs_mt') IS NOT NULL DROP TABLE #blitz_qs_mt;
+IF OBJECT_ID('tempdb..#blitz_qs_norm') IS NOT NULL DROP TABLE #blitz_qs_norm;
+SELECT DISTINCT TOP 50 q.query_id, LEFT(ISNULL(qt.query_sql_text, N''), 1200) AS txt
+INTO #blitz_qs_mt
+FROM sys.query_store_runtime_stats rs
+JOIN sys.query_store_plan q_plan ON q_plan.plan_id = rs.plan_id
+JOIN sys.query_store_query q ON q.query_id = q_plan.query_id
+JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id
+ORDER BY q.query_id;
+CREATE TABLE #blitz_qs_norm (query_id bigint NOT NULL PRIMARY KEY,
+                             query_text_normalized nvarchar(max) NULL);
+DECLARE @qsid bigint, @raw nvarchar(max), @s nvarchar(max), @out nvarchar(max);
+DECLARE @p int, @q int, @best int, @kind char(2);
+DECLARE @sq int, @lc int, @bc int;
+DECLARE @fin nvarchar(max), @i int, @ch nchar(1), @prev nchar(1), @identrun bit;
+DECLARE cur CURSOR LOCAL FAST_FORWARD FOR SELECT query_id, txt FROM #blitz_qs_mt;
+OPEN cur;
+FETCH NEXT FROM cur INTO @qsid, @raw;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+  SET @s = @raw; SET @out = N'';
+  WHILE @s IS NOT NULL AND LEN(@s) > 0
+  BEGIN
+    SET @sq = CHARINDEX(N'''', @s);
+    SET @lc = CHARINDEX(N'--', @s);
+    SET @bc = CHARINDEX(N'/*', @s);
+    SET @best = 0; SET @kind = '';
+    IF @sq > 0 AND (@best = 0 OR @sq < @best) SELECT @best = @sq, @kind = 'sq';
+    IF @lc > 0 AND (@best = 0 OR @lc < @best) SELECT @best = @lc, @kind = 'lc';
+    IF @bc > 0 AND (@best = 0 OR @bc < @best) SELECT @best = @bc, @kind = 'bc';
+    IF @best = 0 BEGIN SET @out = @out + @s; SET @s = N''; BREAK; END
+    SET @out = @out + LEFT(@s, @best - 1);
+    IF @kind = 'sq'
+    BEGIN
+      SET @p = @best + 1; SET @q = -1;
+      WHILE @p <= LEN(@s)
+      BEGIN
+        IF SUBSTRING(@s, @p, 1) = N''''
+        BEGIN
+          IF SUBSTRING(@s, @p + 1, 1) = N'''' SET @p = @p + 2
+          ELSE BEGIN SET @q = @p; BREAK; END
+        END ELSE SET @p = @p + 1;
+      END
+      SET @out = @out + N'?';
+      IF @q = -1 SET @s = N'' ELSE SET @s = SUBSTRING(@s, @q + 1, LEN(@s));
+    END
+    ELSE IF @kind = 'lc'
+    BEGIN
+      SET @p = CHARINDEX(NCHAR(10), @s, @best + 2);
+      IF @p = 0 SET @s = N'' ELSE SET @s = SUBSTRING(@s, @p, LEN(@s));
+    END
+    ELSE
+    BEGIN
+      SET @p = CHARINDEX(N'*/', @s, @best + 2);
+      IF @p = 0 SET @s = N'' ELSE SET @s = SUBSTRING(@s, @p + 2, LEN(@s));
+    END
+  END
+  SET @fin = N''; SET @i = 1; SET @prev = '';
+  WHILE @i <= LEN(@out)
+  BEGIN
+    SET @ch = SUBSTRING(@out, @i, 1);
+    IF @ch IN (CHAR(9), CHAR(10), CHAR(13), NCHAR(32))
+      BEGIN
+        IF LEN(@fin) > 0 AND RIGHT(@fin, 1) <> N' ' SET @fin = @fin + N' ';
+        SET @identrun = 0;
+      END
+    ELSE IF @ch LIKE N'[0-9]'
+      BEGIN
+        IF @prev LIKE N'[A-Za-z_]' BEGIN SET @fin = @fin + @ch; SET @identrun = 1; END
+        ELSE IF @prev LIKE N'[0-9]' AND @identrun = 1 SET @fin = @fin + @ch;
+        ELSE IF @prev NOT LIKE N'[0-9]' BEGIN SET @fin = @fin + N'?'; SET @identrun = 0; END
+      END
+    ELSE BEGIN SET @fin = @fin + @ch; SET @identrun = 0; END
+    SET @prev = @ch;
+    SET @i = @i + 1;
+  END
+  SET @fin = LTRIM(RTRIM(@fin));
+  IF LEN(@fin) > 1200 SET @fin = LEFT(@fin, 1200) + N'...[truncated]';
+  INSERT INTO #blitz_qs_norm (query_id, query_text_normalized) VALUES (@qsid, @fin);
+  FETCH NEXT FROM cur INTO @qsid, @raw;
+END
+CLOSE cur; DEALLOCATE cur;
 SELECT ISNULL((
     SELECT TOP 50
         q.query_id,
         p.plan_id,
         -- texte remplacé par SHA-256 (zero-knowledge)
         CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', ISNULL(qt.query_sql_text, N'')), 2) AS query_text_sha256,
+        -- texte normalisé (littéraux -> « ? », tronqué 1200)
+        (SELECT qn.query_text_normalized FROM #blitz_qs_norm qn
+          WHERE qn.query_id = q.query_id) AS query_text_normalized,
         rs.execution_type_desc,
         rs.count_executions,
         rs.avg_duration             / 1000.0 AS avg_duration_ms,
@@ -336,6 +495,8 @@ SELECT ISNULL((
     ORDER BY rs.avg_duration DESC
 FOR JSON PATH
 ), '[]') AS sections;
+DROP TABLE #blitz_qs_mt;
+DROP TABLE #blitz_qs_norm;
 END
 ELSE IF OBJECT_ID('sys.query_store_runtime_stats') IS NOT NULL
 BEGIN
@@ -358,30 +519,121 @@ GO
 
 -- ============================================================
 -- §8 : PLAN CACHE — top requêtes volatiles (fallback QS off)
---  Texte remplacé par SHA-256
+--  Texte remplacé par SHA-256 ; + texte normalisé (littéraux -> « ? »),
+--  calculé côté serveur (tables temporaires de session, aucun objet permanent).
 -- ============================================================
-SELECT ISNULL((
+IF OBJECT_ID('tempdb..#blitz_pc_mt') IS NOT NULL DROP TABLE #blitz_pc_mt;
+IF OBJECT_ID('tempdb..#blitz_pc_norm') IS NOT NULL DROP TABLE #blitz_pc_norm;
 SELECT TOP 30
-    qs.sql_handle,
-    qs.plan_handle,
-    qs.execution_count,
-    qs.total_worker_time    / qs.execution_count / 1000 AS avg_cpu_ms,
-    qs.total_elapsed_time   / qs.execution_count / 1000 AS avg_elapsed_ms,
-    qs.total_logical_reads  / qs.execution_count        AS avg_logical_reads,
-    qs.total_logical_writes / qs.execution_count        AS avg_logical_writes,
-    qs.creation_time,
-    qs.last_execution_time,
-    qs.plan_generation_num,  -- recompilations
-    -- texte remplacé par SHA-256
-    CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', ISNULL(t.text, N'')), 2) AS sql_text_sha256,
-    cp.usecounts,
-    cp.cacheobjtype
+  ROW_NUMBER() OVER (ORDER BY qs.total_worker_time DESC) AS rid,
+  qs.sql_handle, qs.plan_handle, qs.execution_count,
+  qs.total_worker_time, qs.total_elapsed_time,
+  qs.total_logical_reads, qs.total_logical_writes,
+  qs.creation_time, qs.last_execution_time, qs.plan_generation_num,
+  t.text AS raw_sql_text, LEFT(ISNULL(t.text, N''), 1200) AS txt
+INTO #blitz_pc_mt
 FROM sys.dm_exec_query_stats qs
 OUTER APPLY sys.dm_exec_sql_text(qs.sql_handle) t
-LEFT JOIN sys.dm_exec_cached_plans cp ON cp.plan_handle = qs.plan_handle
-ORDER BY qs.total_worker_time DESC
+ORDER BY qs.total_worker_time DESC;
+CREATE TABLE #blitz_pc_norm (rid int NOT NULL PRIMARY KEY,
+                             query_text_normalized nvarchar(max) NULL);
+DECLARE @rid int, @raw nvarchar(max), @s nvarchar(max), @out nvarchar(max);
+DECLARE @p int, @q int, @best int, @kind char(2);
+DECLARE @sq int, @lc int, @bc int;
+DECLARE @fin nvarchar(max), @i int, @ch nchar(1), @prev nchar(1), @identrun bit;
+DECLARE cur CURSOR LOCAL FAST_FORWARD FOR SELECT rid, txt FROM #blitz_pc_mt;
+OPEN cur;
+FETCH NEXT FROM cur INTO @rid, @raw;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+  SET @s = @raw; SET @out = N'';
+  WHILE @s IS NOT NULL AND LEN(@s) > 0
+  BEGIN
+    SET @sq = CHARINDEX(N'''', @s);
+    SET @lc = CHARINDEX(N'--', @s);
+    SET @bc = CHARINDEX(N'/*', @s);
+    SET @best = 0; SET @kind = '';
+    IF @sq > 0 AND (@best = 0 OR @sq < @best) SELECT @best = @sq, @kind = 'sq';
+    IF @lc > 0 AND (@best = 0 OR @lc < @best) SELECT @best = @lc, @kind = 'lc';
+    IF @bc > 0 AND (@best = 0 OR @bc < @best) SELECT @best = @bc, @kind = 'bc';
+    IF @best = 0 BEGIN SET @out = @out + @s; SET @s = N''; BREAK; END
+    SET @out = @out + LEFT(@s, @best - 1);
+    IF @kind = 'sq'
+    BEGIN
+      SET @p = @best + 1; SET @q = -1;
+      WHILE @p <= LEN(@s)
+      BEGIN
+        IF SUBSTRING(@s, @p, 1) = N''''
+        BEGIN
+          IF SUBSTRING(@s, @p + 1, 1) = N'''' SET @p = @p + 2
+          ELSE BEGIN SET @q = @p; BREAK; END
+        END ELSE SET @p = @p + 1;
+      END
+      SET @out = @out + N'?';
+      IF @q = -1 SET @s = N'' ELSE SET @s = SUBSTRING(@s, @q + 1, LEN(@s));
+    END
+    ELSE IF @kind = 'lc'
+    BEGIN
+      SET @p = CHARINDEX(NCHAR(10), @s, @best + 2);
+      IF @p = 0 SET @s = N'' ELSE SET @s = SUBSTRING(@s, @p, LEN(@s));
+    END
+    ELSE
+    BEGIN
+      SET @p = CHARINDEX(N'*/', @s, @best + 2);
+      IF @p = 0 SET @s = N'' ELSE SET @s = SUBSTRING(@s, @p + 2, LEN(@s));
+    END
+  END
+  SET @fin = N''; SET @i = 1; SET @prev = '';
+  WHILE @i <= LEN(@out)
+  BEGIN
+    SET @ch = SUBSTRING(@out, @i, 1);
+    IF @ch IN (CHAR(9), CHAR(10), CHAR(13), NCHAR(32))
+      BEGIN
+        IF LEN(@fin) > 0 AND RIGHT(@fin, 1) <> N' ' SET @fin = @fin + N' ';
+        SET @identrun = 0;
+      END
+    ELSE IF @ch LIKE N'[0-9]'
+      BEGIN
+        IF @prev LIKE N'[A-Za-z_]' BEGIN SET @fin = @fin + @ch; SET @identrun = 1; END
+        ELSE IF @prev LIKE N'[0-9]' AND @identrun = 1 SET @fin = @fin + @ch;
+        ELSE IF @prev NOT LIKE N'[0-9]' BEGIN SET @fin = @fin + N'?'; SET @identrun = 0; END
+      END
+    ELSE BEGIN SET @fin = @fin + @ch; SET @identrun = 0; END
+    SET @prev = @ch;
+    SET @i = @i + 1;
+  END
+  SET @fin = LTRIM(RTRIM(@fin));
+  IF LEN(@fin) > 1200 SET @fin = LEFT(@fin, 1200) + N'...[truncated]';
+  INSERT INTO #blitz_pc_norm (rid, query_text_normalized) VALUES (@rid, @fin);
+  FETCH NEXT FROM cur INTO @rid, @raw;
+END
+CLOSE cur; DEALLOCATE cur;
+GO
+SELECT ISNULL((
+SELECT
+    m.sql_handle,
+    m.plan_handle,
+    m.execution_count,
+    m.total_worker_time    / m.execution_count / 1000 AS avg_cpu_ms,
+    m.total_elapsed_time   / m.execution_count / 1000 AS avg_elapsed_ms,
+    m.total_logical_reads  / m.execution_count        AS avg_logical_reads,
+    m.total_logical_writes / m.execution_count        AS avg_logical_writes,
+    m.creation_time,
+    m.last_execution_time,
+    m.plan_generation_num,  -- recompilations
+    -- texte remplacé par SHA-256
+    CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', ISNULL(m.raw_sql_text, N'')), 2) AS sql_text_sha256,
+    -- texte normalisé (littéraux -> « ? », tronqué 1200)
+    (SELECT pn.query_text_normalized FROM #blitz_pc_norm pn WHERE pn.rid = m.rid) AS query_text_normalized,
+    cp.usecounts,
+    cp.cacheobjtype
+FROM #blitz_pc_mt m
+LEFT JOIN sys.dm_exec_cached_plans cp ON cp.plan_handle = m.plan_handle
+ORDER BY m.total_worker_time DESC
 FOR JSON PATH
 ), '[]') AS sections;
+DROP TABLE #blitz_pc_mt;
+DROP TABLE #blitz_pc_norm;
 GO
 
 -- ---------------------------------------------------------------------------

@@ -300,7 +300,7 @@ src, dst = sys.argv[1], sys.argv[2]
 # Attributs showplan porteurs de texte de requête, de littéraux ou d'expressions
 # utilisateur : remplacés par "?" avant tout départ du serveur.
 SENSITIVE = re.compile(
-    r'(?P<attr>StatementText|ConstValue|ScalarString|Expression'
+    r'(?P<attr>StatementText|ParameterizedText|ConstValue|ScalarString|Expression'
     r'|ParameterCompiledValue|ParameterRuntimeValue|ParameterValue|QueryText'
     r'|BatchSqlHandle|StatementSqlHandle|PlanHandle)="[^"]*"'
 )

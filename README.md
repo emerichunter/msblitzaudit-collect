@@ -21,13 +21,35 @@ stability and security, without extracting application data.
   sizes and autogrowth; duplicate and redundant indexes; Query Store top
   queries by average duration; plan-cache volatile queries as a fallback when
   Query Store is off.
+- **Plans and distribution**: `plan_summary_top30` (XQuery over
+  `sys.dm_exec_query_plan`: operators, spill, implicit-conversion, key-lookup
+  flags, estimated vs actual rows) and `stat_histograms` (bounded histogram of
+  the largest tables' statistics). Optional `--with-plan-xml` adds the raw
+  showplan XML (`plans_db_<db>.json`), sanitized so no query literal leaves the
+  server. Every plan/query entry also carries `query_text_normalized`: the
+  query text normalized **on the server** (string and numeric literals
+  replaced by `?`, comments stripped, whitespace collapsed, truncated to 1200
+  characters) so the report can show the shape of a query without ever
+  exporting a literal.
 - **Schema DDL**: one schema dump per database.
 
 ## What does not leave the server
 
-Row data, parameter literals and query text. Query text is replaced on the
-server side by `HASHBYTES('SHA2_256', ...)`, so the bundle carries a
-fingerprint, not the statement. Password hashes are never read: logins are
+Row data, parameter literals and raw query text. Query text is reduced on the
+server side to two forms, neither of which is the statement:
+
+- a `HASHBYTES('SHA2_256', ...)` fingerprint (`query_text_sha256` /
+  `sql_text_sha256`), unchanged;
+- `query_text_normalized`: literals removed — string literals (including `''`
+  escapes) and numeric literals replaced by `?`, comments stripped, whitespace
+  collapsed, truncated to 1200 characters — computed **server-side in T-SQL**
+  (no user function, no permanent table, a session temp table only; runs on
+  2017/2019/2022).
+
+The optional `--with-plan-xml` showplan XML is sanitized before leaving the
+server: any attribute that can carry query text or a literal
+(`StatementText`, `ConstValue`, `ScalarString`, `Expression`, parameter
+values, handles) is replaced by `?`. Password hashes are never read: logins are
 described by type and state only. Connection strings are not collected.
 
 ## Requirements
@@ -82,12 +104,28 @@ The container must provide `sqlcmd`; the official SQL Server images do.
 
 ## Supported versions
 
-| Version | Status |
-|---|---|
-| SQL Server 2017 (14.x) | Validated live |
-| SQL Server 2019 (15.x) | Validated live |
-| SQL Server 2022 (16.x) | Validated live |
-| Azure SQL Database / Managed Instance | In scope, not yet live-validated |
+Minimum: **SQL Server 2017 (14.x)**. SQL Server 2016 is **not** supported: the
+collector uses `STRING_AGG` (and `STRING_ESCAPE`), which are absent before
+2017.
+
+| Version | General collection | Plans / distribution family | Auth / Always On |
+|---|---|---|---|
+| SQL Server 2017 (14.x) | Validated live | **Not yet replayed** (to replay) | Validated live |
+| SQL Server 2019 (15.x) | Validated live | **Not yet replayed** (to replay) | Validated live |
+| SQL Server 2022 (16.x) | Validated live | Validated live | Validated live |
+| SQL Server 2016 (13.x) | Not supported (`STRING_AGG` absent) | — | — |
+| Azure SQL Database / Managed Instance | In scope, not yet live-validated | In scope, not yet live-validated | — |
+
+What is measured vs. announced:
+
+- **General collection** (instance, per-database, backups, Agent, Always On) is
+  validated live on 2017, 2019 and 2022.
+- The **"plans and distribution" family** (`plan_summary_top30`,
+  `stat_histograms`, `query_text_normalized`, `--with-plan-xml`) is validated
+  live on **2022 only**. The SQL is written to run on 2017+ (no 2019/2022-only
+  syntax; a session temp table plus a recursive CTE), but the 2017 and 2019
+  containers have not been replayed yet — this is the complement to replay
+  (heavy images, tight disk on the dev host).
 
 Validated on Linux containers with `tests/battle-test.sh` and the findings
 harness in `tests/mssql/`. Two controls are `NA` on Linux for platform reasons,
