@@ -80,6 +80,14 @@ stability and security, without extracting application data.
   (`sys.query_store_query_variant`, SQL 2022+) lists PSPO plan variants.
   Version-dependent sections are probed (`_present:false` + reason when absent),
   never a silent PASS.
+- **TempDB governance (Resource Governor, SQL 2025)**: `instance/rg_workload_groups_tempdb.json`
+  carries the per-workload-group TempDB caps and accounting
+  (`group_max_tempdb_data_mb`/`group_max_tempdb_data_percent`,
+  `tempdb_data_space_kb`, `peak_tempdb_data_space_kb`,
+  `total_tempdb_data_limit_violation_count`), collected by column probing on
+  `sys.resource_governor_workload_groups` + `sys.dm_resource_governor_workload_groups`.
+  Below SQL 2025 the columns do not exist, so the section is declared
+  `_present:false` with a reason and the `PERF-16` control is NA famille.
 
 ## What does not leave the server
 

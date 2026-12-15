@@ -159,6 +159,7 @@ mssql_audit_<instance>_<horodatage>/
 │   ├── tempdb_file_space.json ← occupation tempdb par type (version store, objets user/internal)
 │   ├── tempdb_session_space.json ← top sessions consommatrices d'espace tempdb
 │   ├── tempdb_memory_optimized.json ← consommateurs mémoire des objets tempdb mémoires (DMV XTP)
+│   ├── rg_workload_groups_tempdb.json ← gouvernance TempDB par groupe de charge (RG, SQL 2025 ; _present:false sous 2022)
 │   ├── memory_clerks.json     ← top clerks, PLE
 │   ├── adr_pvs.json           ← PVS persistant ADR + flags CDC/ADR (SQL 2019+)
 │   ├── schedulers.json        ← schedulers VISIBLE ONLINE (runnable/workers/IO)
