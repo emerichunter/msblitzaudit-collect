@@ -25,6 +25,7 @@
 #    --database DATABASE      Collecter une seule base (défaut : toutes)
 #    --output-dir DIR         Répertoire de sortie (défaut : auto-généré)
 #    --docker-container NAME  Exécuter sqlcmd dans ce conteneur Docker
+#    --read-only-intent       Connexions avec -K ReadOnly (réplica secondaire lisible)
 #    --no-schema-dump         Ne pas exporter le DDL via sqlcmd
 #    -h, --help               Aide
 #
@@ -70,6 +71,7 @@ MS_PASSWORD="${MSSQL_PWD:-}"
 MS_DATABASE=""
 OUTPUT_DIR=""
 DOCKER_CONTAINER=""
+READ_ONLY_INTENT=0
 NO_SCHEMA_DUMP=0
 
 # ---------------------------------------------------------------------------
@@ -84,6 +86,7 @@ while [[ $# -gt 0 ]]; do
     --database|--databases) MS_DATABASE="$2";   shift 2 ;;
     --output-dir)        OUTPUT_DIR="$2";       shift 2 ;;
     --docker-container)  DOCKER_CONTAINER="$2"; shift 2 ;;
+    --read-only-intent)  READ_ONLY_INTENT=1;     shift ;;
     --no-schema-dump)    NO_SCHEMA_DUMP=1;      shift ;;
     -h|--help)           usage ;;
     *) _err "Argument inconnu : $1" ;;
@@ -154,6 +157,8 @@ _sqlcmd() {
   local out_file="$2"
   local db="${3:-master}"
   local tmp_in tmp_out
+  local intent_args=()
+  [[ "$READ_ONLY_INTENT" -eq 1 ]] && intent_args=(-K ReadOnly)
 
   if [[ "$SQLCMD_IN_DOCKER" -eq 1 ]]; then
     tmp_in="/tmp/blitz_in_$(basename "$sql_file")_$$"
@@ -175,12 +180,12 @@ _sqlcmd() {
     if [[ -n "$MS_PASSWORD" ]]; then
       docker exec -e "SQLCMDPASSWORD=${MS_PASSWORD}" "$DOCKER_CONTAINER" \
         "$SQLCMD_CMD" -S "localhost,${MS_PORT}" -U "$MS_USER" \
-          -d "$db" -C -y 0 -i "$tmp_in" -o "$tmp_out" \
+          "${intent_args[@]}" -d "$db" -C -y 0 -i "$tmp_in" -o "$tmp_out" \
           2>/dev/null || rc=$?
     else
       docker exec "$DOCKER_CONTAINER" \
         "$SQLCMD_CMD" -S "localhost,${MS_PORT}" -U "$MS_USER" \
-          -d "$db" -C -y 0 -i "$tmp_in" -o "$tmp_out" \
+          "${intent_args[@]}" -d "$db" -C -y 0 -i "$tmp_in" -o "$tmp_out" \
           2>/dev/null || rc=$?
     fi
     SQLCMD_LAST_RC="$rc"
@@ -191,6 +196,7 @@ _sqlcmd() {
 
   else
     local conn_args=(-S "${MS_HOST},${MS_PORT}" -U "$MS_USER" -d "$db" -C -b)
+    [[ "$READ_ONLY_INTENT" -eq 1 ]] && conn_args+=(-K ReadOnly)
     [[ -n "$MS_PASSWORD" ]] && conn_args+=(-P "$MS_PASSWORD")
     local rc=0
     "$SQLCMD_CMD" "${conn_args[@]}" -i "$sql_file" -o "$out_file" 2>/dev/null || rc=$?
