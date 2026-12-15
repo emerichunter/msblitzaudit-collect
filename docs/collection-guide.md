@@ -203,6 +203,7 @@ sha256sum -c SHA256SUMS
 
 | Version | Build | État |
 |---|---|---|
+| SQL Server 2025 | 17.x (17.0.5075.4) | ✅ Validé (instance unique + réplication ; Always On non rejoué) |
 | SQL Server 2022 | 16.x | ✅ Validé |
 | SQL Server 2019 | 15.x | ✅ Validé |
 | SQL Server 2017 | 14.x | ✅ Validé |
