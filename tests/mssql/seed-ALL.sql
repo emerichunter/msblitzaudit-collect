@@ -390,6 +390,177 @@ GO
 --   l'échec est prouvé sur bundle corrompu (gate 5).
 
 -- =============================================================================
+-- SECTION 11 : PLANS ET HISTOGRAMMES — anti-patterns de plan (L8)
+-- =============================================================================
+-- [PLAN-01] key lookup forcé sur une grosse table (big_orders, 100 000 lignes)
+-- [PLAN-02] spill tempdb (tri de 120 000 lignes, MAX_GRANT_PERCENT = 1)
+-- [PLAN-03] conversion implicite (conv_test.code VARCHAR comparé à un INT)
+-- [PLAN-04] écart estimation/réel (stats_gap : 10 000 lignes puis +60 000)
+-- [STAT-01] histogramme très dissymétrique (skew_table.grp=42 sur 27 000/30 000)
+-- [STAT-02] statistiques périmées (st_stats_gap_bucket NORECOMPUTE, 60 000 modifs)
+-- La base blitz_plan_db est recréée à chaque exécution (idempotent).
+SET NOCOUNT ON;
+GO
+IF DB_ID('blitz_plan_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE blitz_plan_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE blitz_plan_db;
+END
+GO
+CREATE DATABASE blitz_plan_db;
+GO
+ALTER DATABASE blitz_plan_db SET RECOVERY SIMPLE;
+GO
+ALTER DATABASE blitz_plan_db SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE);
+GO
+USE blitz_plan_db;
+GO
+SET NOCOUNT ON;
+
+-- 1) grande table : key lookup + volume
+IF OBJECT_ID('dbo.big_orders') IS NOT NULL DROP TABLE dbo.big_orders;
+CREATE TABLE dbo.big_orders (
+    order_id    INT IDENTITY(1,1) PRIMARY KEY CLUSTERED,
+    customer_id INT NOT NULL,
+    amount      INT NOT NULL,
+    status      TINYINT NOT NULL,
+    pad         CHAR(120) NOT NULL DEFAULT 'x'
+);
+CREATE INDEX ix_big_orders_customer ON dbo.big_orders(customer_id);
+GO
+;WITH n AS (
+    SELECT TOP (100000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS r
+    FROM sys.all_columns a CROSS JOIN sys.all_columns b
+)
+INSERT INTO dbo.big_orders (customer_id, amount, status, pad)
+SELECT r % 50, r % 1000, r % 4, 'x' FROM n;
+GO
+
+-- 2) table a stats perimees (NORECOMPUTE) : ecart estimation/reel + key lookup
+IF OBJECT_ID('dbo.stats_gap') IS NOT NULL DROP TABLE dbo.stats_gap;
+CREATE TABLE dbo.stats_gap (
+    id      INT IDENTITY(1,1) PRIMARY KEY CLUSTERED,
+    bucket  INT NOT NULL,
+    payload CHAR(120) NOT NULL DEFAULT 'y'
+);
+CREATE INDEX ix_stats_gap_bucket ON dbo.stats_gap(bucket);
+GO
+;WITH n AS (
+    SELECT TOP (10000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS r
+    FROM sys.all_columns a CROSS JOIN sys.all_columns b
+)
+INSERT INTO dbo.stats_gap (bucket, payload) SELECT (r % 100) + 1, 'y' FROM n;
+GO
+CREATE STATISTICS st_stats_gap_bucket ON dbo.stats_gap(bucket) WITH NORECOMPUTE;
+GO
+;WITH n AS (
+    SELECT TOP (60000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS r
+    FROM sys.all_columns a CROSS JOIN sys.all_columns b
+)
+INSERT INTO dbo.stats_gap (bucket, payload) SELECT 1, 'y' FROM n;
+GO
+
+-- 3) conversion implicite : varchar compare a un int
+IF OBJECT_ID('dbo.conv_test') IS NOT NULL DROP TABLE dbo.conv_test;
+CREATE TABLE dbo.conv_test (
+    id      INT IDENTITY(1,1) PRIMARY KEY CLUSTERED,
+    code    VARCHAR(20) NOT NULL,
+    payload CHAR(80) NOT NULL DEFAULT 'z'
+);
+CREATE INDEX ix_conv_code ON dbo.conv_test(code);
+GO
+;WITH n AS (
+    SELECT TOP (20000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS r
+    FROM sys.all_columns a CROSS JOIN sys.all_columns b
+)
+INSERT INTO dbo.conv_test (code, payload) SELECT CAST(r + 1000 AS varchar(20)), 'z' FROM n;
+GO
+
+-- 4) histogramme tres dissymetrique
+IF OBJECT_ID('dbo.skew_table') IS NOT NULL DROP TABLE dbo.skew_table;
+CREATE TABLE dbo.skew_table (
+    id      INT IDENTITY(1,1) PRIMARY KEY CLUSTERED,
+    grp     INT NOT NULL,
+    payload CHAR(60) NOT NULL DEFAULT 'w'
+);
+GO
+;WITH n AS (
+    SELECT TOP (30000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS r
+    FROM sys.all_columns a CROSS JOIN sys.all_columns b
+)
+INSERT INTO dbo.skew_table (grp, payload)
+SELECT CASE WHEN r <= 27000 THEN 42 ELSE (r % 100) + 1000 END, 'w' FROM n;
+GO
+CREATE STATISTICS st_skew_grp ON dbo.skew_table(grp);
+GO
+
+-- 5) table pour debordement tempdb (tri large avec grant minimal)
+IF OBJECT_ID('dbo.spill_src') IS NOT NULL DROP TABLE dbo.spill_src;
+CREATE TABLE dbo.spill_src (
+    id      INT IDENTITY(1,1) PRIMARY KEY CLUSTERED,
+    payload CHAR(200) NOT NULL DEFAULT 's'
+);
+GO
+;WITH n AS (
+    SELECT TOP (120000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS r
+    FROM sys.all_columns a CROSS JOIN sys.all_columns b
+)
+INSERT INTO dbo.spill_src (payload) SELECT 's' + CAST(r AS varchar(10)) FROM n;
+GO
+
+-- =============================================================================
+-- Charge : peuple le plan cache et Query Store avec des plans mesurables
+-- =============================================================================
+-- Key lookup + gros volume (50 clients, ~2000 lignes chacun)
+DECLARE @c INT;
+SET @c = 7;
+WHILE @c < 32
+BEGIN
+    EXEC sp_executesql N'SELECT order_id, customer_id, amount, status, pad FROM dbo.big_orders WITH (INDEX(ix_big_orders_customer), FORCESEEK) WHERE customer_id = @c;',
+         N'@c int', @c = @c;
+    SET @c = @c + 5;
+END
+GO
+
+-- Ecart estimation/reel + key lookup sur 60000 lignes reelles estimees a ~100
+EXEC sp_executesql N'SELECT id, payload FROM dbo.stats_gap WITH (INDEX(ix_stats_gap_bucket), FORCESEEK) WHERE bucket = @b;',
+     N'@b int', @b = 1;
+GO
+
+-- Conversion implicite (code varchar compare a un int)
+EXEC sp_executesql N'SELECT id, payload FROM dbo.conv_test WHERE code = @n;',
+     N'@n int', @n = 12345;
+GO
+
+-- Acces histogramme skew (plan simple)
+SELECT id, payload FROM dbo.skew_table WHERE grp = 42;
+GO
+
+-- Debordement tempdb : tri de 120000 lignes avec grant plafonne a 1 %
+SELECT id, payload FROM dbo.spill_src
+ORDER BY CHECKSUM(payload), id
+OPTION (MAXDOP 1, MAX_GRANT_PERCENT = 1);
+GO
+
+-- Requete sentinelle (litteral) : doit disparaitre du XML sanitise
+SELECT COUNT(*) AS sentinel_count FROM dbo.big_orders WHERE pad = N'SENTINEL_PLANXML_DO_NOT_LEAK_9f3c';
+GO
+
+-- Relit les stats perimees pour figer le plan avant collecte
+EXEC sp_executesql N'SELECT id, payload FROM dbo.stats_gap WITH (INDEX(ix_stats_gap_bucket), FORCESEEK) WHERE bucket = @b;',
+     N'@b int', @b = 1;
+GO
+
+-- Rechauffe finale : le plan spill doit être le plus récent du cache (LRU)
+SELECT id, payload FROM dbo.spill_src
+ORDER BY CHECKSUM(payload), id
+OPTION (MAXDOP 1, MAX_GRANT_PERCENT = 1);
+GO
+
+USE master;
+GO
+
+-- =============================================================================
 -- FIN DU SEED
 -- Résumé des faiblesses plantées :
 --   SEC-01 : sa activé
@@ -412,6 +583,12 @@ GO
 --   PERF-11 : autogrowth en % (blitz_pct_growth)
 --   STAB-03 : aucune sauvegarde complète récente pour blitz_bad_db/blitz_pct_growth
 --   AGENT-01 : job blitz_failing_job en échec (last_run_outcome=0)
+--   PLAN-01 : key lookup sur big_orders (100 000 lignes)
+--   PLAN-02 : spill tempdb (spill_src, MAX_GRANT_PERCENT = 1)
+--   PLAN-03 : conversion implicite (conv_test.code VARCHAR = INT)
+--   PLAN-04 : écart estimation/réel (stats_gap, stats périmées)
+--   STAT-01 : histogramme déséquilibré (skew_table.grp=42)
+--   STAT-02 : statistiques périmées (st_stats_gap_bucket, 60 000 modifs)
 -- =============================================================================
-PRINT 'seed-ALL.sql terminé — 20 faiblesses plantées';
+PRINT 'seed-ALL.sql terminé — 26 faiblesses plantées';
 GO

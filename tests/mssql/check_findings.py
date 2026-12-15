@@ -87,6 +87,33 @@ def json_files(bundle, pattern):
     return sorted(Path(bundle).glob(pattern))
 
 
+def stat_section_rows(bundle, key):
+    """Concatène une section de tous les stat_db_*.json.
+
+    Renvoie (lignes, raison). Une section absente de tous les fichiers est une
+    absence de famille (None) ; une section présente mais vide est une mesure
+    valide ([]).
+    """
+    files = json_files(bundle, "stat_db_*.json")
+    if not files:
+        return None, "aucun fichier stat_db_*.json"
+    rows = []
+    present = False
+    for path in files:
+        data, err = load_json(bundle, path.name)
+        if err or not isinstance(data, dict):
+            continue
+        value = data.get(key)
+        if isinstance(value, dict) and value.get("_present") is False:
+            continue
+        if isinstance(value, list):
+            present = True
+            rows.extend(value)
+    if not present:
+        return None, f"section {key} absente de tous les stat_db_*.json"
+    return rows, None
+
+
 def ag_topology(bundle):
     """Charge hadr/ag_topology.json et renvoie (liste d'AG, erreur).
 
@@ -499,6 +526,143 @@ def check_perf12(bundle):
 # rend NA (motivé) au lieu de les évaluer.
 # ---------------------------------------------------------------------------
 
+def check_plan01(bundle):
+    """PLAN-01 : key lookup sur une grosse table (>= 1000 lignes par exécution)."""
+    rows, reason = stat_section_rows(bundle, "plan_summary_top30")
+    if reason:
+        return None, reason
+    hits = [
+        r for r in rows
+        if r.get("has_key_lookup")
+        and as_float(r.get("avg_rows")) >= PLAN_KEY_LOOKUP_MIN_ROWS
+    ]
+    if hits:
+        sample = "; ".join(
+            f"{r.get('query_hash')} avg_rows={as_float(r.get('avg_rows')):.0f}"
+            for r in hits[:3]
+        )
+        return True, (
+            f"{len(hits)} plan(s) key lookup >= {PLAN_KEY_LOOKUP_MIN_ROWS} "
+            f"lignes : {sample}"
+        )
+    return False, f"{len(rows)} plan(s) ; aucun key lookup sur grosse table"
+
+
+def check_plan02(bundle):
+    """PLAN-02 : spill tempdb mesuré sur un plan du top 30."""
+    rows, reason = stat_section_rows(bundle, "plan_summary_top30")
+    if reason:
+        return None, reason
+    hits = [r for r in rows if r.get("has_spill")]
+    if hits:
+        sample = "; ".join(
+            f"{r.get('query_hash')} spills={as_int(r.get('total_spills')) or 0}"
+            for r in hits[:3]
+        )
+        return True, f"{len(hits)} plan(s) avec spill tempdb : {sample}"
+    return False, f"{len(rows)} plan(s) ; aucun spill mesuré"
+
+
+def check_plan03(bundle):
+    """PLAN-03 : conversion implicite affectant le plan."""
+    rows, reason = stat_section_rows(bundle, "plan_summary_top30")
+    if reason:
+        return None, reason
+    hits = [r for r in rows if r.get("has_implicit_conversion")]
+    if hits:
+        sample = "; ".join(str(r.get("query_hash")) for r in hits[:3])
+        return True, f"{len(hits)} plan(s) avec conversion implicite : {sample}"
+    return False, f"{len(rows)} plan(s) ; aucune conversion implicite mesurée"
+
+
+def check_plan04(bundle):
+    """PLAN-04 : écart fort entre lignes estimées et lignes réelles."""
+    rows, reason = stat_section_rows(bundle, "plan_summary_top30")
+    if reason:
+        return None, reason
+    hits = []
+    for row in rows:
+        executions = as_int(row.get("execution_count"))
+        avg = as_float(row.get("avg_rows"))
+        est = as_float(row.get("est_rows"))
+        if executions is None or executions < PLAN_EST_GAP_MIN_EXECUTIONS:
+            continue
+        if max(avg, est) < PLAN_EST_GAP_MIN_ROWS:
+            continue
+        low = min(avg, est)
+        if low <= 0:
+            continue
+        ratio = max(avg, est) / low
+        if ratio >= PLAN_EST_GAP_RATIO:
+            hits.append((row, ratio))
+    if hits:
+        sample = "; ".join(
+            f"{r.get('query_hash')} est={r.get('est_rows')} "
+            f"avg={r.get('avg_rows')} x{ratio:.1f}"
+            for r, ratio in hits[:3]
+        )
+        return True, (
+            f"{len(hits)} plan(s) avec écart estimation/réel >= "
+            f"x{PLAN_EST_GAP_RATIO:.0f} : {sample}"
+        )
+    return False, (
+        f"{len(rows)} plan(s) ; aucun écart estimation/réel >= "
+        f"x{PLAN_EST_GAP_RATIO:.0f}"
+    )
+
+
+def check_stat01(bundle):
+    """STAT-01 : histogramme fortement déséquilibré."""
+    rows, reason = stat_section_rows(bundle, "stat_histograms")
+    if reason:
+        return None, reason
+    hits = [
+        r for r in rows
+        if as_float(r.get("rows")) >= STAT_MIN_ROWS
+        and as_float(r.get("skew_ratio")) >= STAT_SKEW_RATIO
+    ]
+    if hits:
+        sample = "; ".join(
+            f"{r.get('table')}.{r.get('stats_name')} "
+            f"skew={as_float(r.get('skew_ratio')):.1f}"
+            for r in hits[:3]
+        )
+        return True, (
+            f"{len(hits)} statistique(s) déséquilibrée(s) >= "
+            f"x{STAT_SKEW_RATIO:.0f} : {sample}"
+        )
+    return False, (
+        f"{len(rows)} statistique(s) ; aucune distribution déséquilibrée >= "
+        f"x{STAT_SKEW_RATIO:.0f}"
+    )
+
+
+def check_stat02(bundle):
+    """STAT-02 : statistiques périmées (modifications non rééchantillonnées)."""
+    rows, reason = stat_section_rows(bundle, "stat_histograms")
+    if reason:
+        return None, reason
+    hits = []
+    for row in rows:
+        total = as_float(row.get("rows"))
+        mods = as_int(row.get("modification_counter"))
+        if total < STAT_MIN_ROWS or mods is None:
+            continue
+        threshold = max(
+            STAT_STALE_MIN_MODIFICATIONS, int(total * STAT_STALE_MOD_RATIO)
+        )
+        if mods >= threshold:
+            hits.append((row, threshold, mods))
+    if hits:
+        sample = "; ".join(
+            f"{r.get('table')}.{r.get('stats_name')} "
+            f"mods={mods} seuil={threshold}"
+            for r, threshold, mods in hits[:3]
+        )
+        return True, f"{len(hits)} statistique(s) périmée(s) : {sample}"
+    return False, f"{len(rows)} statistique(s) ; aucune statistique périmée"
+
+
 def check_ag01(bundle):
     """AG-01 : réplica déconnecté ou operational_state = NOT_HEALTHY."""
     ags, err = ag_topology(bundle)
@@ -679,6 +843,17 @@ def check_ag06(bundle):
 #   * STAB-04 : aucune page suspecte dans msdb.dbo.suspect_pages.
 #   * AGENT-01: chaque job a un dernier run réussi (last_run_outcome = 1).
 # ---------------------------------------------------------------------------
+
+# Seuils des contrôles plan/histogramme (familles plan_summary_top30 et
+# stat_histograms ; NA famille si absentes, jamais un PASS silencieux).
+PLAN_KEY_LOOKUP_MIN_ROWS = 1000
+PLAN_EST_GAP_RATIO = 10.0
+PLAN_EST_GAP_MIN_ROWS = 100
+PLAN_EST_GAP_MIN_EXECUTIONS = 2
+STAT_MIN_ROWS = 1000
+STAT_SKEW_RATIO = 3.0
+STAT_STALE_MIN_MODIFICATIONS = 500
+STAT_STALE_MOD_RATIO = 0.20
 
 WAIT_DOMINANT_SHARE = 0.10
 WAIT_TARGETED_SHARE = 0.10
@@ -955,12 +1130,24 @@ CHECKS = {
     "AG-04": check_ag04,
     "AG-05": check_ag05,
     "AG-06": check_ag06,
+    "PLAN-01": check_plan01,
+    "PLAN-02": check_plan02,
+    "PLAN-03": check_plan03,
+    "PLAN-04": check_plan04,
+    "STAT-01": check_stat01,
+    "STAT-02": check_stat02,
 }
 
 # Contrôles conditionnels : évalués seulement quand une availability group est
 # réellement mesurée. Sur une instance sans AG ils sont NA (et n'entrent pas
 # dans le compteur « ignorés », qui reste le reflet des NA statiques d'expected).
 AG_CHECK_IDS = frozenset({"AG-01", "AG-02", "AG-03", "AG-04", "AG-05", "AG-06"})
+
+# Contrôles des familles plans/histogrammes : absents d'un bundle ancien, ils
+# sont NA « famille » et n'entrent ni dans « ignorés » ni dans « NA conditionnel ».
+PLAN_STAT_IDS = frozenset({
+    "PLAN-01", "PLAN-02", "PLAN-03", "PLAN-04", "STAT-01", "STAT-02",
+})
 
 
 def read_expected(path):
@@ -1006,6 +1193,7 @@ def main(argv=None):
     controls = read_expected(args.expected)
     passed = failed = skipped = 0
     conditional_na = 0
+    family_na = 0
     failures = []
     has_ag, ag_reason = bundle_has_ag(bundle)
 
@@ -1041,6 +1229,14 @@ def main(argv=None):
 
         found, detail = check(bundle)
         if found is None:
+            if check_id in PLAN_STAT_IDS:
+                family_na += 1
+                if not args.quiet:
+                    print(
+                        f"  NA    {check_id} : {description} — "
+                        f"famille absente ({detail})"
+                    )
+                continue
             # NA conditionnel motivé par une mesure (AG absente, cluster_type = NONE...)
             conditional_na += 1
             if not args.quiet:
@@ -1065,6 +1261,11 @@ def main(argv=None):
         print(
             f"  {conditional_na} contrôle(s) en NA conditionnel "
             "(hors décompte des ignorés)"
+        )
+    if family_na:
+        print(
+            f"  {family_na} contrôle(s) en NA famille absente "
+            "(plans/histogrammes non collectés)"
         )
     if failures:
         print()

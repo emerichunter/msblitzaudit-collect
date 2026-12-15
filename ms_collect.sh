@@ -27,6 +27,7 @@
 #    --docker-container NAME  Exécuter sqlcmd dans ce conteneur Docker
 #    --read-only-intent       Connexions avec -K ReadOnly (réplica secondaire lisible)
 #    --no-schema-dump         Ne pas exporter le DDL via sqlcmd
+#    --with-plan-xml          Ajouter plans_db_<base>.json (XML showplan sanitizé)
 #    -h, --help               Aide
 #
 #  Exemples :
@@ -73,6 +74,7 @@ OUTPUT_DIR=""
 DOCKER_CONTAINER=""
 READ_ONLY_INTENT=0
 NO_SCHEMA_DUMP=0
+WITH_PLAN_XML=0
 
 # ---------------------------------------------------------------------------
 # Parsing des arguments
@@ -88,6 +90,7 @@ while [[ $# -gt 0 ]]; do
     --docker-container)  DOCKER_CONTAINER="$2"; shift 2 ;;
     --read-only-intent)  READ_ONLY_INTENT=1;     shift ;;
     --no-schema-dump)    NO_SCHEMA_DUMP=1;      shift ;;
+    --with-plan-xml)     WITH_PLAN_XML=1;       shift ;;
     -h|--help)           usage ;;
     *) _err "Argument inconnu : $1" ;;
   esac
@@ -195,7 +198,7 @@ _sqlcmd() {
     docker exec "$DOCKER_CONTAINER" rm -f "$tmp_in" "$tmp_out" 2>/dev/null || true
 
   else
-    local conn_args=(-S "${MS_HOST},${MS_PORT}" -U "$MS_USER" -d "$db" -C -b)
+    local conn_args=(-S "${MS_HOST},${MS_PORT}" -U "$MS_USER" -d "$db" -C -b -y 0)
     [[ "$READ_ONLY_INTENT" -eq 1 ]] && conn_args+=(-K ReadOnly)
     [[ -n "$MS_PASSWORD" ]] && conn_args+=(-P "$MS_PASSWORD")
     local rc=0
@@ -282,6 +285,45 @@ for chunk in chunks:
 # Aucun JSON valide trouvé
 print('{"_family":"unknown","_present":false,"_reason":"no_valid_json_in_sqlcmd_output"}', end='')
 PYEOF
+}
+
+# _sanitize_plan_xml SRC DST — masque les attributs porteurs de texte/littéraux
+# dans le XML showplan avant toute écriture dans le bundle. Entrée : JSON propre
+# (tableau d'objets avec plan_xml). Sortie : même tableau sanitizé.
+_sanitize_plan_xml() {
+  local src="$1" dst="$2"
+  python3 - "$src" "$dst" <<'PY'
+import sys, json, re
+
+src, dst = sys.argv[1], sys.argv[2]
+
+# Attributs showplan porteurs de texte de requête, de littéraux ou d'expressions
+# utilisateur : remplacés par "?" avant tout départ du serveur.
+SENSITIVE = re.compile(
+    r'(?P<attr>StatementText|ConstValue|ScalarString|Expression'
+    r'|ParameterCompiledValue|ParameterRuntimeValue|ParameterValue|QueryText'
+    r'|BatchSqlHandle|StatementSqlHandle|PlanHandle)="[^"]*"'
+)
+
+try:
+    with open(src, encoding='utf-8-sig', errors='replace') as f:
+        data = json.load(f)
+except Exception as e:
+    with open(dst, 'w', encoding='utf-8') as f:
+        json.dump({"_present": False, "_reason": "plan_xml_parse_error:%s" % e}, f)
+    raise SystemExit(0)
+
+if not isinstance(data, list):
+    data = []
+
+for entry in data:
+    xml = entry.get('plan_xml')
+    if isinstance(xml, str):
+        entry['plan_xml'] = SENSITIVE.sub(r'\g<attr>="?"', xml)
+
+with open(dst, 'w', encoding='utf-8') as f:
+    json.dump(data, f, ensure_ascii=False)
+PY
 }
 
 # _sqlcmd_json QUERY OUT_FILE [DATABASE]
@@ -374,9 +416,84 @@ if [[ -n "$MAJOR_VER" ]] && [[ "$MAJOR_VER" =~ ^[0-9]+$ ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Découverte des bases
+# ---------------------------------------------------------------------------
+_step "Phase 3 : Découverte des bases"
+
+DB_LIST_OUT="${OUTPUT_DIR}/_databases.txt"
+_sqlcmd_query "
+SET NOCOUNT ON;
+SELECT name
+FROM sys.databases
+WHERE name NOT IN ('master','tempdb','model','msdb','_blitz_replay')
+  AND state_desc = 'ONLINE'
+ORDER BY name;
+" "$DB_LIST_OUT"
+
+DATABASES=()
+while IFS= read -r line; do
+  line="$(echo "$line" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  [[ -z "$line" ]] && continue
+  [[ "$line" =~ ^[-]+$ ]] && continue
+  [[ "$line" =~ ^[0-9]+\ row ]] && continue
+  [[ "$line" =~ ^name$ ]] && continue
+  DATABASES+=("$line")
+done < "$DB_LIST_OUT"
+
+if [[ -n "$MS_DATABASE" ]]; then
+  DATABASES=("$MS_DATABASE")
+  _info "Mode mono-base : ${MS_DATABASE}"
+fi
+
+if [[ ${#DATABASES[@]} -eq 0 ]]; then
+  _warn "Aucune base utilisateur trouvée (ou problème de droits). Collecte instance uniquement."
+else
+  _ok "Bases à collecter : ${DATABASES[*]}"
+fi
+
+# ---------------------------------------------------------------------------
+# Pré-collecte des plans (cache chaud)
+# ---------------------------------------------------------------------------
+# Le cache de plans est sous pression dans le conteneur. On capture le résumé
+# XQuery de chaque base AVANT la collecte instance et les autres bases, puis
+# Phase 5 réinjecte ce fichier dans stat_db_<base>.json. Le répertoire commence
+# par « _ » : il est exclu du manifeste et du bundle final.
+PLAN_PREFETCH_DIR="${OUTPUT_DIR}/_plan_prefetch"
+mkdir -p "$PLAN_PREFETCH_DIR"
+_step "Phase 3b : Pré-collecte des plans"
+if [[ ${#DATABASES[@]} -eq 0 ]]; then
+  _info "Aucune base : pré-collecte ignorée"
+else
+  for DB in "${DATABASES[@]}"; do
+    _PREF="${PLAN_PREFETCH_DIR}/${DB}.json"
+    _sqlcmd "${SQL_DIR}/ms_plan_summary_dump.sql" "${_PREF}.raw" "$DB"
+    _clean_json_file "${_PREF}.raw" > "$_PREF"
+    rm -f "${_PREF}.raw"
+    _PREFSIZE="$(wc -c < "$_PREF" | tr -d ' ')"
+    _ok "plans ${DB} pré-collectés (${_PREFSIZE} octets)"
+
+    if [[ "$WITH_PLAN_XML" -eq 1 ]]; then
+      _XRAW="${PLAN_PREFETCH_DIR}/xml_${DB}.json.raw"
+      _XCLEAN="${PLAN_PREFETCH_DIR}/xml_${DB}.json.clean"
+      _XOUT="${PLAN_PREFETCH_DIR}/xml_${DB}.json"
+      _sqlcmd "${SQL_DIR}/ms_plan_xml_dump.sql" "$_XRAW" "$DB"
+      if [[ "${SQLCMD_LAST_RC:-0}" -eq 0 ]]; then
+        _clean_json_file "$_XRAW" > "$_XCLEAN"
+        _sanitize_plan_xml "$_XCLEAN" "$_XOUT"
+        _XSIZE="$(wc -c < "$_XOUT" | tr -d ' ')"
+        _ok "XML ${DB} pré-collecté (${_XSIZE} octets, sanitizé)"
+      else
+        _warn "XML ${DB} : sqlcmd exit ${SQLCMD_LAST_RC} (non collecté)"
+      fi
+      rm -f "$_XRAW" "$_XCLEAN"
+    fi
+  done
+fi
+
+# ---------------------------------------------------------------------------
 # Collecte niveau instance
 # ---------------------------------------------------------------------------
-_step "Phase 3 : Collecte niveau instance"
+_step "Phase 4 : Collecte niveau instance"
 
 _sqlcmd "${SQL_DIR}/ms_instance_dump.sql" "${OUTPUT_DIR}/instance/_raw_instance.txt"
 
@@ -533,42 +650,6 @@ for _crit in configurations server_principals wait_stats; do
 done
 
 # ---------------------------------------------------------------------------
-# Découverte des bases
-# ---------------------------------------------------------------------------
-_step "Phase 4 : Découverte des bases"
-
-DB_LIST_OUT="${OUTPUT_DIR}/_databases.txt"
-_sqlcmd_query "
-SET NOCOUNT ON;
-SELECT name
-FROM sys.databases
-WHERE name NOT IN ('master','tempdb','model','msdb','_blitz_replay')
-  AND state_desc = 'ONLINE'
-ORDER BY name;
-" "$DB_LIST_OUT"
-
-DATABASES=()
-while IFS= read -r line; do
-  line="$(echo "$line" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-  [[ -z "$line" ]] && continue
-  [[ "$line" =~ ^[-]+$ ]] && continue
-  [[ "$line" =~ ^[0-9]+\ row ]] && continue
-  [[ "$line" =~ ^name$ ]] && continue
-  DATABASES+=("$line")
-done < "$DB_LIST_OUT"
-
-if [[ -n "$MS_DATABASE" ]]; then
-  DATABASES=("$MS_DATABASE")
-  _info "Mode mono-base : ${MS_DATABASE}"
-fi
-
-if [[ ${#DATABASES[@]} -eq 0 ]]; then
-  _warn "Aucune base utilisateur trouvée (ou problème de droits). Collecte instance uniquement."
-else
-  _ok "Bases à collecter : ${DATABASES[*]}"
-fi
-
-# ---------------------------------------------------------------------------
 # Collecte par base : catalogue + statistiques
 # ---------------------------------------------------------------------------
 _step "Phase 5 : Collecte par base"
@@ -658,11 +739,12 @@ PY
   STAT_OUT="${OUTPUT_DIR}/stat_db_${DB}.json"
   _sqlcmd "${SQL_DIR}/ms_stat_dump.sql" "${STAT_OUT}.raw" "$DB"
 
-  python3 - "${STAT_OUT}.raw" "$STAT_OUT" <<'PY'
-import sys, json
+  python3 - "${STAT_OUT}.raw" "$STAT_OUT" "${PLAN_PREFETCH_DIR}/${DB}.json" <<'PY'
+import sys, json, os
 
 raw_file = sys.argv[1]
 out_file = sys.argv[2]
+prefetch_file = sys.argv[3] if len(sys.argv) > 3 else ""
 
 def clean_sqlcmd_json(text):
     result = []; depth = 0; in_string = False; escape = False
@@ -700,9 +782,11 @@ for i, ch in enumerate(content):
             start = -1
 
 section_names = [
+    "plan_summary_top30",
     "index_usage", "missing_indexes", "index_fragmentation",
     "vlf_count", "db_files", "redundant_indexes",
-    "query_store_top50", "plan_cache_top30"
+    "query_store_top50", "plan_cache_top30",
+    "stat_histograms"
 ]
 result = {}
 for name, chunk in zip(section_names, chunks):
@@ -712,6 +796,17 @@ for name, chunk in zip(section_names, chunks):
         result[name] = {"_present": False, "_reason": f"parse_error:{e}"}
 for name in section_names[len(chunks):]:
     result[name] = {"_present": False, "_reason": "section_absente"}
+
+# Réinjecter la pré-collecte à chaud des plans (prioritaire sur la section 9,
+# collectée plus tard et sujette à l'éviction du cache).
+if prefetch_file and os.path.isfile(prefetch_file):
+    try:
+        with open(prefetch_file, encoding='utf-8-sig') as f:
+            prefetched = json.load(f)
+        if isinstance(prefetched, list):
+            result["plan_summary_top30"] = prefetched
+    except Exception:
+        pass
 
 result["_family"] = "stat"
 with open(out_file, 'w', encoding='utf-8') as f:
@@ -726,8 +821,32 @@ PY
     _ok "stat_db_${DB}.json (${_SSIZE} octets)"
   fi
 
+  # XML showplan optionnel (--with-plan-xml) : copié depuis la pré-collecte
+  # à chaud (déjà sanitizée), jamais requêté après l'éviction du cache.
+  if [[ "$WITH_PLAN_XML" -eq 1 ]]; then
+    PLAN_PREF="${PLAN_PREFETCH_DIR}/xml_${DB}.json"
+    PLAN_OUT="${OUTPUT_DIR}/plans_db_${DB}.json"
+    if [[ -f "$PLAN_PREF" ]]; then
+      cp "$PLAN_PREF" "$PLAN_OUT"
+      if grep -q '"_present": false' "$PLAN_OUT" 2>/dev/null; then
+        _warn "plans_db_${DB}.json non exploitable (parse error)"
+      else
+        _PSIZE="$(wc -c < "$PLAN_OUT" | tr -d ' ')"
+        _ok "plans_db_${DB}.json (${_PSIZE} octets, XML sanitizé)"
+      fi
+    else
+      _warn "plans_db_${DB}.json : pré-collecte XML absente"
+    fi
+  fi
+
   COLLECTED_DBS+=("$DB")
 done
+
+# Nettoyer la pré-collecte (hors manifeste, contenu déjà sanitizé/copié).
+if [[ -d "$PLAN_PREFETCH_DIR" ]]; then
+  rm -f "${PLAN_PREFETCH_DIR}"/* 2>/dev/null || true
+  rmdir "$PLAN_PREFETCH_DIR" 2>/dev/null || true
+fi
 
 # ---------------------------------------------------------------------------
 # Collecte backup (msdb)

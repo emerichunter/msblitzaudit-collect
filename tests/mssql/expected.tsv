@@ -37,6 +37,12 @@ PERF-09	performance	WARN	UDF scalaire T-SQL (dbo.fn_scalar_bad)
 PERF-10	performance	WARN	Index redondant (ix_a est préfixe de ix_a_b sur dbo.table_redundant_idx)
 PERF-11	performance	WARN	Autogrowth en % sur blitz_pct_growth (is_percent_growth=1)
 PERF-12	performance	NA	tempdb mono-fichier — conteneur Linux mono-instance : tempdb 2 fichiers, non représentatif
+PLAN-01	performance	WARN	Key lookup sur grosse table (plan_summary_top30 has_key_lookup, avg_rows >= 1000)
+PLAN-02	performance	WARN	Spill tempdb mesuré dans un plan du top 30 (total_spills > 0)
+PLAN-03	performance	WARN	Conversion implicite affectant le plan (PlanAffectingConvert)
+PLAN-04	performance	WARN	Écart estimation/réel >= x10 sur un plan exécuté au moins 2 fois
+STAT-01	performance	WARN	Histogramme fortement déséquilibré (skew_ratio >= 3, table >= 1000 lignes)
+STAT-02	performance	WARN	Statistiques périmées (modification_counter >= max(500, 20% des lignes))
 WAIT-01	performance	PASS	Attente dominante non bénigne ≤ 10 % du wait_time_ms total (SOS_WORK_DISPATCHER/BROKER_* exclus)
 WAIT-02	performance	PASS	Attentes ciblées PAGEIOLATCH_*/WRITELOG/CXPACKET/CXCONSUMER/LCK_*/RESOURCE_SEMAPHORE ≤ 10 % du total
 MEM-01	performance	PASS	Clerk hors buffer pool ≤ 50 % de la mémoire hors buffer pool (MEMORYCLERK_SQL* ≤ 40 %)
