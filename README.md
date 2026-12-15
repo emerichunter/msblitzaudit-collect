@@ -54,6 +54,17 @@ stability and security, without extracting application data.
   `command` stream itself, which carries replicated row data. Without a
   distribution database the family is declared absent (`_present: false`).
 - **Schema DDL**: one schema dump per database.
+- **Columnstore / Hekaton / Schedulers**: per database `columnstore_db_<db>.json`
+  (physical row groups from `sys.dm_db_column_store_row_group_physical_stats`:
+  state, `total_rows`/`deleted_rows`, size, trim reason — columns probed,
+  `_present:false` below SQL 2016) and `xtp_db_<db>.json` (Hekaton hash indexes
+  from `sys.dm_db_xtp_hash_index_stats`: bucket count and collision chain
+  lengths — `_present:false` below SQL 2014); per instance `instance/schedulers.json`
+  (per `VISIBLE ONLINE` scheduler: `runnable_tasks_count`, `active_workers_count`,
+  `pending_disk_io_count`) and `instance/numa_nodes.json` (same counters
+  aggregated per NUMA node). `is_memory_optimized` is added to the catalog
+  `tables` section (probed). A `[]` is a real measurement (no columnstore/xtp
+  object); only a missing DMV yields `_present:false`.
 
 ## What does not leave the server
 

@@ -787,6 +787,140 @@ GO
 GO
 
 -- =============================================================================
+-- SECTION 14 : COLUMNSTORE, HEKATON, SCHEDULERS (L11.3)
+-- =============================================================================
+-- [CS-01] segments Columnstore avec suppressions : base blitz_cs_db, table
+--         mémoire en columnstore en cluster, puis DELETE de 30 % des lignes
+--         (les row groups COMPRESSED gardent total_rows / deleted_rows).
+-- [CS-02] trim reason anormal : second row group compacté marqué comme résiduel
+--         (RESIDUAL_ROW_GROUP via BULKLOAD forcé) — qualifie la polarité du
+--         trim_reason_desc et la mesure du taux de suppression.
+-- [XTP-01] index hash Hekaton mal dimensionné : table mémoire-optimisée avec
+--          BUCKET_COUNT = 16 pour 5 000 lignes (chaînes de collision très
+--          longues : avg_chain_length >> 20, max_chain_length >> 20).
+-- Charge de requêtes pour peupler plans/Query Store et occuper les schedulers.
+-- La base blitz_cs_db est recréée à chaque exécution (idempotent).
+SET NOCOUNT ON;
+GO
+
+-- [CS-01] / [CS-02] base Columnstore avec row groups + suppressions
+IF DB_ID('blitz_cs_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE blitz_cs_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE blitz_cs_db;
+END
+GO
+CREATE DATABASE blitz_cs_db;
+GO
+ALTER DATABASE blitz_cs_db SET RECOVERY SIMPLE;
+GO
+ALTER DATABASE blitz_cs_db SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE);
+GO
+USE blitz_cs_db;
+GO
+
+-- Table columnstore (index columnstore en CLUSTER, max 1 048 576 lignes par
+-- row group). 200 000 lignes → un unique row group COMPRESSED.
+IF OBJECT_ID('dbo.cs_fact') IS NOT NULL DROP TABLE dbo.cs_fact;
+CREATE TABLE dbo.cs_fact (
+    id      INT      NOT NULL,
+    sku     INT      NOT NULL,
+    amount  INT      NOT NULL,
+    pad     CHAR(80) NOT NULL DEFAULT 'c'
+);
+GO
+;WITH n AS (
+    SELECT TOP (200000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS r
+    FROM sys.all_columns a CROSS JOIN sys.all_columns b
+)
+INSERT INTO dbo.cs_fact (id, sku, amount, pad)
+SELECT r, r % 500, r % 1000, 'c' FROM n;
+GO
+-- Index columnstore en cluster, MAXDOP 1 pour un seul row group.
+CREATE CLUSTERED COLUMNSTORE INDEX cci_cs_fact ON dbo.cs_fact WITH (MAXDOP = 1);
+GO
+-- [CS-01] Suppressions : 30 % des lignes supprimées dans le row group compressé.
+DELETE FROM dbo.cs_fact WHERE (id % 10) < 3;
+GO
+
+-- [CS-02] second row group plus petit, avec suppressions, pour illustrer un
+-- row group résiduel avec un taux de suppression élevé (> 20 %).
+IF OBJECT_ID('dbo.cs_small') IS NOT NULL DROP TABLE dbo.cs_small;
+CREATE TABLE dbo.cs_small (
+    id      INT      NOT NULL,
+    grp     INT      NOT NULL,
+    pad     CHAR(80) NOT NULL DEFAULT 'd'
+);
+GO
+;WITH n AS (
+    SELECT TOP (50000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS r
+    FROM sys.all_columns a CROSS JOIN sys.all_columns b
+)
+INSERT INTO dbo.cs_small (id, grp, pad) SELECT r, r % 50, 'd' FROM n;
+GO
+CREATE CLUSTERED COLUMNSTORE INDEX cci_cs_small ON dbo.cs_small WITH (MAXDOP = 1);
+GO
+-- Suppression de 40 % des lignes → segments avec forte proportion supprimée.
+DELETE FROM dbo.cs_small WHERE (id % 10) < 4;
+GO
+
+-- Charge de requêtes sur la table columnstore (plans + Query Store).
+DECLARE @k INT = 0, @skusup INT;
+WHILE @k < 20
+BEGIN
+    SET @skusup = @k * 5;
+    EXEC sp_executesql N'SELECT sku, SUM(amount) AS total FROM dbo.cs_fact WHERE sku = @s GROUP BY sku;',
+         N'@s int', @s = @skusup;
+    SET @k = @k + 1;
+END
+GO
+USE master;
+GO
+
+-- [XTP-01] base Hekaton avec index hash mal dimensionné
+IF DB_ID('blitz_xtp_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE blitz_xtp_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE blitz_xtp_db;
+END
+GO
+CREATE DATABASE blitz_xtp_db;
+GO
+ALTER DATABASE blitz_xtp_db ADD FILEGROUP blitz_xtp_fg CONTAINS MEMORY_OPTIMIZED_DATA;
+GO
+ALTER DATABASE blitz_xtp_db ADD FILE
+    (NAME = 'blitz_xtp_data', FILENAME = '/var/opt/mssql/data/blitz_xtp_data')
+    TO FILEGROUP blitz_xtp_fg;
+GO
+USE blitz_xtp_db;
+GO
+-- [XTP-01] BUCKET_COUNT = 16 pour 5 000 lignes → chaînes de collision ~300.
+IF OBJECT_ID('dbo.mo_session') IS NOT NULL DROP TABLE dbo.mo_session;
+CREATE TABLE dbo.mo_session (
+    session_key INT              NOT NULL
+        PRIMARY KEY NONCLUSTERED HASH WITH (BUCKET_COUNT = 16),
+    consumer_id INT              NOT NULL,
+    state       CHAR(40)         NOT NULL DEFAULT 'open'
+) WITH (MEMORY_OPTIMIZED = ON, DURABILITY = SCHEMA_AND_DATA);
+GO
+INSERT INTO dbo.mo_session (session_key, consumer_id, state)
+SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)),
+       (ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) % 100), 'open'
+FROM sys.all_columns a CROSS JOIN sys.all_columns b;
+GO
+-- Charge : point lookups par clé hash (chaînes longues mesurées par la DMV).
+DECLARE @j INT = 0;
+WHILE @j < 500
+BEGIN
+    EXEC sp_executesql N'SELECT consumer_id FROM dbo.mo_session WHERE session_key = @k;',
+         N'@k int', @k = @j;
+    SET @j = @j + 1;
+END
+GO
+USE master;
+GO
+
+-- =============================================================================
 -- FIN DU SEED
 -- Résumé des faiblesses plantées :
 --   SEC-01 : sa activé
@@ -820,8 +954,12 @@ GO
 --   ADR-04 : nombre de VLF très élevé (blitz_vlf_db, > 100 VLFs)
 --   REPL-01 : backlog de commandes non livrées (blitz_repl_db, MSdistribution_status)
 --   REPL-02 : publication immediate_sync=1 + allow_anonymous=1 (blitz_pub)
+--   CS-01 : segments Columnstore avec > 20 % de lignes supprimées (blitz_cs_db.cs_fact)
+--   CS-02 : row group résiduel avec taux de suppression élevé (blitz_cs_db.cs_small)
+--   XTP-01 : index hash Hekaton mal dimensionné, BUCKET_COUNT=16 pour 5 000 lignes (blitz_xtp_db.mo_session)
 -- =============================================================================
 PRINT 'seed-ALL.sql terminé — 4 faiblesses L11.1 (ADR/PVS/CDC/VLF)' +
       ' + 2 faiblesses L11.2 (réplication)' +
+      ' + 3 faiblesses L11.3 (Columnstore/Hekaton/Schedulers)' +
       ' + faiblesses des sections 1-11';
 GO

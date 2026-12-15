@@ -158,10 +158,14 @@ mssql_audit_<instance>_<horodatage>/
 │   ├── tempdb_files.json      ← fichiers tempdb, autogrowth
 │   ├── memory_clerks.json     ← top clerks, PLE
 │   ├── adr_pvs.json           ← PVS persistant ADR + flags CDC/ADR (SQL 2019+)
+│   ├── schedulers.json        ← schedulers VISIBLE ONLINE (runnable/workers/IO)
+│   ├── numa_nodes.json        ← agrégat des mêmes compteurs par nœud NUMA
 │   └── ...
 ├── databases/
-│   ├── catalog_db_<base>.json ← objets, index, stats, options de base (dont is_cdc_enabled, is_accelerated_database_recovery_on)
-│   └── stat_db_<base>.json    ← usage index, missing index, fragmentation, VLF (nombre + taille max)
+│   ├── catalog_db_<base>.json ← objets, index, stats, options de base (dont is_cdc_enabled, is_accelerated_database_recovery_on, is_memory_optimized)
+│   ├── stat_db_<base>.json    ← usage index, missing index, fragmentation, VLF (nombre + taille max)
+│   ├── columnstore_db_<base>.json ← row groups Columnstore (total_rows/deleted_rows, trim reason ; DMV SQL 2016+)
+│   ├── xtp_db_<base>.json     ← index hash Hekaton (buckets, chaînes ; DMV SQL 2014+)
 ├── backup/
 │   └── backupset.json         ← historique de sauvegarde agrégé
 ├── agent/

@@ -61,3 +61,7 @@ AG-08	cluster	AUTO	low_water_mark_for_ghosts figé : un secondaire retient un LW
 AG-09	cluster	AUTO	Attentes Parallel Redo (PARALLEL_REDO_*, DIRTY_PAGE_TABLE_LOCK, DPT_ENTRY_LOCK) > 10 % du wait_time_ms total
 REPL-01	replication	FAIL	Backlog de distribution : UndelivCmdsInDistDB > 10000 (blitz_repl_db, blitz_pub) ou transaction publiée en attente > 900 s
 REPL-02	replication	FAIL	Publication en immediate_sync = 1 ET allow_anonymous = 1 (blitz_pub : synthèse immédiate + abonnés anonymes)
+CS-01	performance	FAIL	Segments Columnstore avec >= 20 % de lignes supprimées (blitz_cs_db.cs_fact : 60000/200000, cs_small : 20000/50000)
+CS-02	performance	PASS	Aucun trim reason Columnstore anormal (INDEX_BUILD / RESIDUAL_ROW_GROUP : compressions réussies)
+XTP-01	performance	FAIL	Index hash Hekaton mal dimensionné (blitz_xtp_db.mo_session BUCKET_COUNT=16 : avg_chain ~312, max_chain ~325)
+SCHED-01	performance	PASS	Aucun scheduler avec runnable_tasks_count > 2 (mesure ponctuelle, seuil documenté)

@@ -521,6 +521,8 @@ _parse_instance_sections() {
     "blocking_snapshot:15"
     "adr_pvs:16"
     "tran_active_snapshot:17"
+    "schedulers:18"
+    "numa_nodes:19"
   )
   # Utiliser python3 pour splitter les sections JSON du fichier brut
   python3 - "$raw_file" "$out_dir" "${section_map[@]}" <<'PY'
@@ -821,6 +823,57 @@ PY
     _warn "stat_db_${DB}.json suspect (${_SSIZE} octets)"
   else
     _ok "stat_db_${DB}.json (${_SSIZE} octets)"
+  fi
+
+  # Columnstore (L11.3) — row groups physiques par base. Le dump SQL émet soit
+  # un tableau JSON ([] = aucun row group Columnstore = mesure valide), soit
+  # une déclaration _present:false (DMV absente sur SQL < 2016). On valide le
+  # JSON et on déclare une absence explicite en repli (jamais un fichier vide).
+  CS_OUT="${OUTPUT_DIR}/columnstore_db_${DB}.json"
+  _sqlcmd "${SQL_DIR}/ms_columnstore_dump.sql" "${CS_OUT}.raw" "$DB"
+  _clean_json_file "${CS_OUT}.raw" > "$CS_OUT"
+  rm -f "${CS_OUT}.raw"
+  python3 - "$CS_OUT" <<'PY'
+import json, sys
+path = sys.argv[1]
+try:
+    with open(path, encoding='utf-8-sig') as f:
+        data = json.load(f)
+except Exception:
+    data = None
+if not isinstance(data, (list, dict)):
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump({"_family": "columnstore", "_present": False,
+                   "_reason": "section columnstore illisible"}, f)
+PY
+  if grep -q '"_present": false' "$CS_OUT" 2>/dev/null; then
+    _info "columnstore ${DB} : famille absente ($(python3 -c "import json;print(json.load(open('$CS_OUT')).get('_reason',''))" 2>/dev/null))"
+  else
+    _ok "columnstore_db_${DB}.json ($(wc -c < "$CS_OUT" | tr -d ' ') octets)"
+  fi
+
+  # Hekaton (L11.3) — index hash des tables mémoire-optimisées par base.
+  XTP_OUT="${OUTPUT_DIR}/xtp_db_${DB}.json"
+  _sqlcmd "${SQL_DIR}/ms_xtp_dump.sql" "${XTP_OUT}.raw" "$DB"
+  _clean_json_file "${XTP_OUT}.raw" > "$XTP_OUT"
+  rm -f "${XTP_OUT}.raw"
+  python3 - "$XTP_OUT" <<'PY'
+import json, sys
+path = sys.argv[1]
+try:
+    with open(path, encoding='utf-8-sig') as f:
+        data = json.load(f)
+except Exception:
+    data = None
+if not isinstance(data, (list, dict)):
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump({"_family": "xtp", "_present": False,
+                   "_reason": "section xtp illisible"}, f)
+PY
+  if grep -q '"_present": false' "$XTP_OUT" 2>/dev/null; then
+    _info "xtp ${DB} : famille absente ($(python3 -c "import json;print(json.load(open('$XTP_OUT')).get('_reason',''))" 2>/dev/null))"
+  else
+    _ok "xtp_db_${DB}.json ($(wc -c < "$XTP_OUT" | tr -d ' ') octets)"
   fi
 
   # XML showplan optionnel (--with-plan-xml) : copié depuis la pré-collecte
@@ -1327,7 +1380,7 @@ manifest = {
     "collected_at_utc": datetime.now(timezone.utc).isoformat(),
     "databases": databases,
     "files":     files,
-    "schema_version": "1"
+    "schema_version": "2"
 }
 
 with open(manifest_f, 'w', encoding='utf-8') as f:

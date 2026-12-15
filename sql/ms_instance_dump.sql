@@ -496,3 +496,62 @@ BEGIN
     SELECT '{"_family":"tran_active_snapshot","_present":false,"_reason":"sys.dm_tran_active_snapshot_database_transactions absent"}' AS sections;
 END
 GO
+
+-- ============================================================
+-- §16 : SCHEDULERS — pression CPU (runnable) et I/O en attente
+--  sys.dm_os_schedulers : compteurs par scheduler VISIBLE ONLINE et
+--  agrégat par nœud NUMA. Un runnable_tasks_count > 2 soutenu sur un
+--  scheduler signale une instance saturée en CPU (tasks prêtes mais sans CPU).
+--  ZERO-KNOWLEDGE : compteurs système uniquement, aucune donnée de session.
+--  Colonnes sondées : parent_node_id / active_workers_count /
+--  pending_disk_io_count existent depuis SQL 2012 ; NULL si absentes.
+-- ============================================================
+DECLARE @sched_has_pending BIT = CASE WHEN EXISTS (
+        SELECT 1 FROM sys.all_columns
+        WHERE object_id = OBJECT_ID('sys.dm_os_schedulers')
+          AND name = 'pending_disk_io_count') THEN 1 ELSE 0 END;
+DECLARE @sched_has_node BIT = CASE WHEN EXISTS (
+        SELECT 1 FROM sys.all_columns
+        WHERE object_id = OBJECT_ID('sys.dm_os_schedulers')
+          AND name = 'parent_node_id') THEN 1 ELSE 0 END;
+DECLARE @sched_has_workers BIT = CASE WHEN EXISTS (
+        SELECT 1 FROM sys.all_columns
+        WHERE object_id = OBJECT_ID('sys.dm_os_schedulers')
+          AND name = 'active_workers_count') THEN 1 ELSE 0 END;
+
+DECLARE @sched_sql NVARCHAR(MAX) = N'
+SELECT ISNULL((
+    SELECT
+        scheduler_id,
+        ' + CASE WHEN @sched_has_node = 1 THEN N'parent_node_id' ELSE N'CAST(NULL AS INT)' END + N' AS parent_node_id,
+        cpu_id,
+        status,
+        ' + CASE WHEN @sched_has_workers = 1 THEN N'active_workers_count' ELSE N'CAST(NULL AS INT)' END + N' AS active_workers_count,
+        runnable_tasks_count,
+        ' + CASE WHEN @sched_has_pending = 1 THEN N'pending_disk_io_count' ELSE N'CAST(NULL AS INT)' END + N' AS pending_disk_io_count
+    FROM sys.dm_os_schedulers
+    WHERE status = N''VISIBLE ONLINE''
+    ORDER BY scheduler_id
+    FOR JSON PATH, INCLUDE_NULL_VALUES
+), N''[]'') AS schedulers;';
+EXEC sys.sp_executesql @sched_sql;
+
+-- Agrégat par nœud NUMA (parent_node_id absent sur les anciennes versions :
+-- agrégat unique node_id = NULL, lisible comme « non ventilé »).
+DECLARE @numa_sql NVARCHAR(MAX) = N'
+SELECT ISNULL((
+    SELECT
+        ' + CASE WHEN @sched_has_node = 1 THEN N'parent_node_id' ELSE N'CAST(NULL AS INT)' END + N' AS parent_node_id,
+        COUNT(*)                                            AS scheduler_count,
+        SUM(runnable_tasks_count)                           AS runnable_tasks_count,
+        MAX(runnable_tasks_count)                           AS max_runnable_tasks_count,
+        ' + CASE WHEN @sched_has_workers = 1 THEN N'SUM(active_workers_count)' ELSE N'CAST(NULL AS INT)' END + N' AS active_workers_count,
+        ' + CASE WHEN @sched_has_pending = 1 THEN N'SUM(pending_disk_io_count)' ELSE N'CAST(NULL AS INT)' END + N' AS pending_disk_io_count
+    FROM sys.dm_os_schedulers
+    WHERE status = N''VISIBLE ONLINE''
+    GROUP BY ' + CASE WHEN @sched_has_node = 1 THEN N'parent_node_id' ELSE N'CAST(NULL AS INT)' END + N'
+    ORDER BY 1
+    FOR JSON PATH, INCLUDE_NULL_VALUES
+), N''[]'') AS numa;';
+EXEC sys.sp_executesql @numa_sql;
+GO

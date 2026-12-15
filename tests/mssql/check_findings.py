@@ -1563,6 +1563,224 @@ def check_adr04(bundle):
     )
 
 
+# ---------------------------------------------------------------------------
+# Familles L11.3 : Columnstore, Hekaton, Schedulers.
+# Polarité mixte, alignée sur le statut attendu d'expected.tsv :
+#   * CS-01  : « détection » — anti-pattern = un row group COMPRESSED dont le
+#              taux de suppression (deleted_rows / total_rows) >= 20 %.
+#   * CS-02  : « détection » — anti-pattern = un trim_reason_desc anormal
+#              (compression mémoire/merge réussi en dépit de la pression),
+#              c.-à-d. pas INDEX_BUILD / BULKLOAD / RESIDUAL_ROW_GROUP (normaux).
+#   * XTP-01 : « détection » — un index hash Hekaton dont max_chain_length > 20
+#              (BUCKET_COUNT sous-dimensionné) ou avg_chain_length > 5.
+#   * SCHED-01 : « sain » — aucun scheduler VISIBLE ONLINE ne présente un
+#              runnable_tasks_count > 2 (seuil documenté, mesure ponctuelle).
+# None -> NA famille (famille absente / _present:false / ancien schéma) ; le
+# bundle de référence sans ces fichiers les remonte en NA famille.
+# Seuils documentés (mesurés sur bundle de référence SQL 2022) :
+#   * CS_DELETED_RATIO_MAX = 0.20 (taux de suppression par segment).
+#   * XTP_MAX_CHAIN_LIMIT = 20 (bad) ; XTP_AVG_CHAIN_LIMIT = 5 (suspect).
+#   * SCHED_RUNNABLE_LIMIT = 2 (run-nable par scheduler).
+# ---------------------------------------------------------------------------
+
+CS_DELETED_RATIO_MAX = 0.20
+XTP_MAX_CHAIN_LIMIT = 20
+XTP_AVG_CHAIN_LIMIT = 5
+SCHED_RUNNABLE_LIMIT = 2
+
+# Trim reasons considérés normaux pour un row group Columnstore : construit par
+# un build d'index ou un chargement en vrac, ou « résiduel » (moins de 102 400
+# lignes compactées avec succès). Tout autre trim signale une compression qui a
+# été interrompue ou retraitée (pression mémoire, merge, recompression).
+CS_TRIM_REASON_NORMAL = frozenset({
+    "", "NONE",
+    "INDEX_BUILD",
+    "BULKLOAD",
+    "RESIDUAL_ROW_GROUP",
+})
+
+
+def columnstore_rows(bundle):
+    """Concatène les row groups Columnstore de tous les columnstore_db_*.json.
+
+    Renvoie (lignes, raison_absence). Une famille absente (_present:false) ou
+    non collectée (aucun fichier) est None -> NA famille ; au moins un fichier
+    présente un tableau (même vide) est une mesure valide.
+    """
+    files = json_files(bundle, "columnstore_db_*.json")
+    if not files:
+        return None, "aucun fichier columnstore_db_*.json (famille non collectée)"
+    rows = []
+    present = False
+    for path in files:
+        data, err = load_json(bundle, path.name)
+        if err:
+            continue
+        if isinstance(data, dict) and data.get("_present") is False:
+            continue
+        if isinstance(data, list):
+            present = True
+            rows.extend(data)
+    if not present:
+        return None, "columnstore absent de tous les columnstore_db_*.json"
+    return rows, None
+
+
+def xtp_rows(bundle):
+    """Concatène les index hash Hekaton de tous les xtp_db_*.json."""
+    files = json_files(bundle, "xtp_db_*.json")
+    if not files:
+        return None, "aucun fichier xtp_db_*.json (famille non collectée)"
+    rows = []
+    present = False
+    for path in files:
+        data, err = load_json(bundle, path.name)
+        if err:
+            continue
+        if isinstance(data, dict) and data.get("_present") is False:
+            continue
+        if isinstance(data, list):
+            present = True
+            rows.extend(data)
+    if not present:
+        return None, "Hekaton absent de tous les xtp_db_*.json"
+    return rows, None
+
+
+def check_cs01(bundle):
+    """CS-01 : row group Columnstore avec >= 20 % de lignes supprimées.
+
+    Polarité « détection » : renvoie True quand un segment COMPRESSED porte un
+    taux de suppression >= CS_DELETED_RATIO_MAX (deleted_rows/total_rows),
+    False quand aucun ne dépasse le seuil. NA famille si Columnstore absent.
+    """
+    rows, reason = columnstore_rows(bundle)
+    if reason:
+        return None, reason
+    compressed = [r for r in rows if (r.get("state_desc") or "").upper() == "COMPRESSED"]
+    hits = []
+    for row in compressed:
+        total = as_int(row.get("total_rows")) or 0
+        deleted = as_int(row.get("deleted_rows")) or 0
+        if total <= 0:
+            continue
+        ratio = deleted / total
+        if ratio >= CS_DELETED_RATIO_MAX:
+            hits.append((row, ratio, total, deleted))
+    if hits:
+        sample = "; ".join(
+            f"obj={r.get('object_id')} rg={r.get('row_group_id')} "
+            f"{deleted}/{total} ({ratio:.0%})"
+            for r, ratio, total, deleted in hits[:3]
+        )
+        return True, (
+            f"{len(hits)} row group(s) Columnstore avec >= {CS_DELETED_RATIO_MAX:.0%} "
+            f"de lignes supprimées : {sample}"
+        )
+    return False, (
+        f"{len(compressed)} row group(s) COMPRESSED ; aucun avec >= "
+        f"{CS_DELETED_RATIO_MAX:.0%} de suppressions"
+    )
+
+
+def check_cs02(bundle):
+    """CS-02 : trim_reason_desc Columnstore anormal (compression interrompue).
+
+    Polarité « sain » : renvoie True quand AUCUN row group ne porte un
+    trim_reason_desc hors de CS_TRIM_REASON_NORMAL (compression réussie), False
+    quand un trim anormal est mesuré (pression mémoire, merge, recompression).
+    NA famille si Columnstore absent.
+    """
+    rows, reason = columnstore_rows(bundle)
+    if reason:
+        return None, reason
+    hits = []
+    for row in rows:
+        trim = str(row.get("trim_reason_desc") or "").upper()
+        if trim in CS_TRIM_REASON_NORMAL:
+            continue
+        hits.append((row, trim))
+    if hits:
+        sample = "; ".join(
+            f"obj={r.get('object_id')} rg={r.get('row_group_id')} trim={trim}"
+            for r, trim in hits[:3]
+        )
+        return False, (
+            f"{len(hits)} row group(s) avec trim reason anormal : {sample}"
+        )
+    trims = {str(r.get("trim_reason_desc") or "NONE").upper() for r in rows}
+    return True, (
+        f"{len(rows)} row group(s) ; trim reasons normaux uniquement "
+        f"({', '.join(sorted(trims)) or 'aucun'})"
+    )
+
+
+def check_xtp01(bundle):
+    """XTP-01 : index hash Hekaton mal dimensionné (chaînes de collision longues).
+
+    Polarité « détection » : renvoie True quand max_chain_length > 20 OU
+    avg_chain_length > 5 (BUCKET_COUNT sous-dimensionné). NA famille si aucune
+    table mémoire-optimisée hash mesurée.
+    """
+    rows, reason = xtp_rows(bundle)
+    if reason:
+        return None, reason
+    hits = []
+    for row in rows:
+        max_chain = as_float(row.get("max_chain_length"))
+        avg_chain = as_float(row.get("avg_chain_length"))
+        if max_chain > XTP_MAX_CHAIN_LIMIT or avg_chain > XTP_AVG_CHAIN_LIMIT:
+            hits.append((row, max_chain, avg_chain))
+    if hits:
+        sample = "; ".join(
+            f"{r.get('table_name')}.{r.get('index_name')} "
+            f"max={maxc:.0f} avg={avgc:.0f} buckets={r.get('total_bucket_count')}"
+            for r, maxc, avgc in hits[:3]
+        )
+        return True, (
+            f"{len(hits)} index hash Hekaton mal dimensionné "
+            f"(max_chain > {XTP_MAX_CHAIN_LIMIT} ou avg_chain > {XTP_AVG_CHAIN_LIMIT}) : "
+            f"{sample}"
+        )
+    return False, (
+        f"{len(rows)} index hash mesuré(s) ; chaînes <= {XTP_MAX_CHAIN_LIMIT} "
+        f"(max) et <= {XTP_AVG_CHAIN_LIMIT} (moyenne)"
+    )
+
+
+def check_sched01(bundle):
+    """SCHED-01 : scheduler avec runnable_tasks_count soutenu (> seuil).
+
+    Polarité « sain » : renvoie True quand aucun scheduler VISIBLE ONLINE ne
+    présente runnable_tasks_count > SCHED_RUNNABLE_LIMIT. Mesure ponctuelle
+    (un seul relevé) : le seuil est documenté ; deux relevés espacés ne sont
+    pas disponibles dans le bundle d'un seul passage. NA famille si la section
+    schedulers est absente.
+    """
+    data, reason = measured_family(bundle, "instance/schedulers.json")
+    if reason:
+        return None, reason
+    rows = rows_of(data)
+    if not rows:
+        return True, "0 scheduler mesuré (famille vide)"
+    hot = [r for r in rows if (as_int(r.get("runnable_tasks_count")) or 0) > SCHED_RUNNABLE_LIMIT]
+    if hot:
+        sample = "; ".join(
+            f"sch={r.get('scheduler_id')} numa={r.get('parent_node_id')} "
+            f"runnable={r.get('runnable_tasks_count')}"
+            for r in hot[:3]
+        )
+        return False, (
+            f"{len(hot)} scheduler(s) avec runnable_tasks_count > "
+            f"{SCHED_RUNNABLE_LIMIT} : {sample}"
+        )
+    total_runnable = sum(as_int(r.get("runnable_tasks_count")) or 0 for r in rows)
+    return True, (
+        f"{len(rows)} scheduler(s) VISIBLE ONLINE ; runnable total={total_runnable}, "
+        f"aucun > {SCHED_RUNNABLE_LIMIT}"
+    )
+
+
 CHECKS = {
     "SEC-01": check_sec01,
     "SEC-02": check_sec02,
@@ -1612,6 +1830,10 @@ CHECKS = {
     "ADR-02": check_adr02,
     "ADR-03": check_adr03,
     "ADR-04": check_adr04,
+    "CS-01": check_cs01,
+    "CS-02": check_cs02,
+    "XTP-01": check_xtp01,
+    "SCHED-01": check_sched01,
 }
 
 # Contrôles conditionnels : évalués seulement quand une availability group est
@@ -1636,6 +1858,12 @@ ADR_FAMILY_IDS = frozenset({"ADR-01", "ADR-02", "ADR-03", "ADR-04"})
 # de distribution n'est présente (réplication non configurée) — jamais PASS
 # silencieux. AG-09 dépend de la famille wait_stats (NA famille si absente).
 REPL_FAMILY_IDS = frozenset({"REPL-01", "REPL-02"})
+
+# Contrôles L11.3 : familles Columnstore (CS-01/CS-02) et Hekaton (XTP-01)
+# absentes d'un bundle antérieur ou d'une instance sans ces objets → NA
+# famille. SCHED-01 dépend de la section schedulers (NA conditionnel si le
+# relevé manque, jamais PASS silencieux).
+CS_XTP_FAMILY_IDS = frozenset({"CS-01", "CS-02", "XTP-01"})
 
 
 def read_expected(path):
@@ -1718,7 +1946,7 @@ def main(argv=None):
         found, detail = check(bundle)
         if found is None:
             if (check_id in PLAN_STAT_IDS or check_id in ADR_FAMILY_IDS
-                    or check_id in REPL_FAMILY_IDS):
+                    or check_id in REPL_FAMILY_IDS or check_id in CS_XTP_FAMILY_IDS):
                 family_na += 1
                 if not args.quiet:
                     print(

@@ -69,16 +69,24 @@ GO
 -- ============================================================
 -- §2 : TABLES — présence/absence de PK, heap, propriétés
 -- ============================================================
+-- is_memory_optimized (L11.3) : drapeau Hekaton de la table, sondé (SQL 2014+).
+-- Sur une version antérieure, NULL au lieu de citer une colonne absente.
+DECLARE @tbl_memopt_expr NVARCHAR(128) =
+    CASE WHEN COL_LENGTH('sys.tables','is_memory_optimized') IS NOT NULL
+         THEN N't.is_memory_optimized'
+         ELSE N'CAST(NULL AS BIT)' END;
+DECLARE @tbl_sql NVARCHAR(MAX) = N'
 SELECT ISNULL((
 SELECT
     t.object_id,
     s.name AS schema_name,
     t.name AS table_name,
     t.type_desc,
-    -- heap = pas d'index clustered
+    -- heap = pas d''index clustered
     CAST(CASE WHEN i_clust.index_id IS NULL THEN 1 ELSE 0 END AS BIT) AS is_heap,
     -- pk absente ?
     CAST(CASE WHEN pk.object_id IS NULL THEN 1 ELSE 0 END AS BIT)     AS no_pk,
+    ' + @tbl_memopt_expr + N' AS is_memory_optimized,
     t.create_date,
     t.modify_date
 FROM sys.tables t
@@ -87,11 +95,12 @@ LEFT JOIN sys.indexes i_clust
     ON i_clust.object_id = t.object_id AND i_clust.index_id = 1
 LEFT JOIN (
     SELECT kc.parent_object_id AS object_id
-    FROM sys.key_constraints kc WHERE kc.type = 'PK'
+    FROM sys.key_constraints kc WHERE kc.type = ''PK''
 ) pk ON pk.object_id = t.object_id
 ORDER BY s.name, t.name
 FOR JSON PATH
-), '[]') AS sections;
+), ''[]'') AS sections;';
+EXEC sys.sp_executesql @tbl_sql;
 GO
 
 -- ============================================================
