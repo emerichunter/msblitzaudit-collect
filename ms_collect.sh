@@ -514,15 +514,18 @@ _parse_instance_sections() {
     "tempdb_files:8"
     "resource_governor_config:9"
     "resource_governor_pools:10"
-    "trace_flags:11"
-    "sys_info:12"
-    "server_audits:13"
-    "assemblies:14"
-    "blocking_snapshot:15"
-    "adr_pvs:16"
-    "tran_active_snapshot:17"
-    "schedulers:18"
-    "numa_nodes:19"
+    "tempdb_file_space:11"
+    "tempdb_session_space:12"
+    "tempdb_memory_optimized:13"
+    "trace_flags:14"
+    "sys_info:15"
+    "server_audits:16"
+    "assemblies:17"
+    "blocking_snapshot:18"
+    "adr_pvs:19"
+    "tran_active_snapshot:20"
+    "schedulers:21"
+    "numa_nodes:22"
   )
   # Utiliser python3 pour splitter les sections JSON du fichier brut
   python3 - "$raw_file" "$out_dir" "${section_map[@]}" <<'PY'
@@ -712,8 +715,8 @@ for i, ch in enumerate(content):
 
 section_names = [
     "db_options", "tables", "indexes", "statistics",
-    "scalar_functions", "db_permissions", "guest_account",
-    "tde", "query_store_options", "connections_encryption"
+    "scalar_functions", "function_stats", "db_permissions", "guest_account",
+    "tde", "query_store_options", "connections_encryption", "query_store_variants"
 ]
 result = {}
 for name, chunk in zip(section_names, chunks):
@@ -1174,6 +1177,29 @@ if [[ "$HADR_ENABLED" == "1" ]]; then
   ), '[]');
   " "${OUTPUT_DIR}/hadr/mirroring.json"
 
+  # Réparation automatique de pages (L11.4) : sys.dm_hadr_auto_page_repair liste
+  # les tentatives de réparation automatique de pages corrompues sur les
+  # réplicas secondaires (Always On). Une entrée = une page corrompue détectée
+  # et réparée depuis un partenaire. ZERO-KNOWLEDGE : identifiants de base et
+  # numéros de page uniquement, aucune donnée métier.
+  _sqlcmd_json "
+  SET NOCOUNT ON;
+  SELECT ISNULL((
+  SELECT
+      d.name AS database_name,
+      apr.file_id,
+      apr.page_id,
+      apr.error_type,
+      apr.page_status,
+      apr.modification_time,
+      apr.page_repaired_by
+  FROM sys.dm_hadr_auto_page_repair apr
+  JOIN sys.databases d ON d.database_id = apr.database_id
+  ORDER BY d.name, apr.modification_time DESC
+  FOR JSON PATH, INCLUDE_NULL_VALUES
+  ), '[]');
+  " "${OUTPUT_DIR}/hadr/auto_page_repair.json"
+
   _ok "HADR collecté"
 else
   # Pas d'AG : vérifier FCI et mirroring
@@ -1201,6 +1227,11 @@ else
   FOR JSON PATH
   ), '[]');
   " "${OUTPUT_DIR}/hadr/mirroring.json"
+
+  # Réparation automatique de pages (L11.4) : sans Always On, aucune réparation
+  # automatique n'existe. On DÉCLARE la famille absente avec un motif mesuré
+  # (le contrôle AG-10 est alors NA conditionnel, jamais un PASS silencieux).
+  printf '{"_family":"hadr_auto_page_repair","_present":false,"_reason":"HADR non activé (IsHadrEnabled=0) : aucune réparation automatique de pages"}' > "${OUTPUT_DIR}/hadr/auto_page_repair.json"
 fi
 
 # ---------------------------------------------------------------------------

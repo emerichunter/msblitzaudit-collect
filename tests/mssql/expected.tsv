@@ -65,3 +65,10 @@ CS-01	performance	FAIL	Segments Columnstore avec >= 20 % de lignes supprimées (
 CS-02	performance	PASS	Aucun trim reason Columnstore anormal (INDEX_BUILD / RESIDUAL_ROW_GROUP : compressions réussies)
 XTP-01	performance	FAIL	Index hash Hekaton mal dimensionné (blitz_xtp_db.mo_session BUCKET_COUNT=16 : avg_chain ~312, max_chain ~325)
 SCHED-01	performance	PASS	Aucun scheduler avec runnable_tasks_count > 2 (mesure ponctuelle, seuil documenté)
+TLS-01	security	FAIL	Connexion non strictement chiffrée : encrypt_option=FALSE ou chiffrement TLS sans TDS 8.0 strict (protocol_version != 0x08000000)
+STAB-05	stability	FAIL	Base sans DBCC CHECKDB récente : last_good_checkdb_time NULL ou > 7 jours (blitz_bad_db/blitz_pct_growth jamais vérifiées)
+AG-10	cluster	AUTO	Réparation automatique de pages mesurée (sys.dm_hadr_auto_page_repair non vide : page corrompue réparée)
+PERF-13	performance	FAIL	Asymétrie des fichiers de données tempdb : nombre de fichiers != cœurs, tailles inégales ou croissance en %
+PERF-14	performance	FAIL	Version store tempdb réservé > 20 % des pages réservées (sys.dm_db_file_space_usage)
+PERF-15	performance	FAIL	UDF scalaire T-SQL non inlinable (is_inlineable=0 : exécution ligne-à-ligne garantie)
+PSPO-01	performance	FAIL	Variantes de plan PSPO mesurées (sys.query_store_query_variant : dispatcher de cardinalité)

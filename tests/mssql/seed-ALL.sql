@@ -958,8 +958,131 @@ GO
 --   CS-02 : row group résiduel avec taux de suppression élevé (blitz_cs_db.cs_small)
 --   XTP-01 : index hash Hekaton mal dimensionné, BUCKET_COUNT=16 pour 5 000 lignes (blitz_xtp_db.mo_session)
 -- =============================================================================
+-- =============================================================================
+-- SECTION 15 : TLS/TDS STRICT, CHECKDB, TEMPDB, UDF NON INLINABLE, PSPO (L11.4)
+-- =============================================================================
+-- [TLS-01] Un chiffrement TLS non strict est mesuré dès qu'une connexion est
+--          présente : sur SQL Server 2022, sqlcmd négocie TDS 7.4 sur TLS
+--          (encrypt_option=TRUE, protocol_version=0x74000004). TDS 8.0 strict
+--          (0x08000000) n'est pas le défaut — le contrôle le signale. Aucune
+--          action de seed : la connexion de collecte suffit.
+-- [STAB-05] Aucune DBCC CHECKDB n'est planifiée : DATABASEPROPERTYEX(<db>,
+--          'LastGoodCheckDbTime') renvoie la sentinelle 1900-01-01 pour les
+--          bases créées par le seed → CHECKDB « jamais exécutée ». Aucune
+--          action de seed (l'absence est l'anti-pattern).
+-- [PERF-13] Asymétrie tempdb : ajout d'un fichier de données supplémentaire en
+--          croissance en pourcentage (10 %) + taille différente → le contrôle
+--          signale le nombre de fichiers, la croissance en %.
+-- [PERF-15] UDF scalaire non INLINEABLE : une fonction scalaire qui affecte une
+--          variable via SELECT (construction disqualifiante pour l'inlining
+--          scalaire SQL 2019+ → is_inlineable = 0).
+-- [PSPO-01] variantes de plan PSPO : Query Store + compat 160 + requête
+--          paramétrée à distribution très asymétrique. Voir bloc dédié.
+SET NOCOUNT ON;
+GO
+
+-- [PERF-13] fichier tempdb supplémentaire, taille distincte + croissance en %.
+-- Idempotent : testé sur le nom du fichier.
+IF NOT EXISTS (SELECT 1 FROM tempdb.sys.database_files WHERE name = N'tempdev_blitz')
+BEGIN
+    BEGIN TRY
+        ALTER DATABASE tempdb
+            ADD FILE (NAME = N'tempdev_blitz', FILENAME = N'/var/opt/mssql/data/tempdev_blitz.ndf',
+                      SIZE = 32MB, FILEGROWTH = 10%);
+    END TRY
+    BEGIN CATCH
+        PRINT 'tempdb ADD FILE ignoré : ' + ERROR_MESSAGE();
+    END CATCH
+END
+GO
+
+-- [PERF-15] UDF scalaire non inlinable (affectation par SELECT dans le corps).
+IF DB_ID('blitz_udf_db') IS NULL
+    CREATE DATABASE blitz_udf_db;
+GO
+USE blitz_udf_db;
+GO
+IF OBJECT_ID('dbo.fn_scalar_noninlinable') IS NOT NULL DROP FUNCTION dbo.fn_scalar_noninlinable;
+GO
+CREATE FUNCTION dbo.fn_scalar_noninlinable (@val INT)
+RETURNS INT
+AS
+BEGIN
+    -- Boucle WHILE : construction disqualifiante pour l'inlining scalaire
+    -- (is_inlineable = 0). L'exécution est ligne-à-ligne.
+    DECLARE @r INT = 0, @i INT = 0;
+    WHILE @i < @val
+    BEGIN
+        SET @r = @r + @i;
+        SET @i = @i + 1;
+    END
+    RETURN @r;
+END
+GO
+-- UDF scalaire inlinable de référence (contraste).
+IF OBJECT_ID('dbo.fn_scalar_inlinable') IS NOT NULL DROP FUNCTION dbo.fn_scalar_inlinable;
+GO
+CREATE FUNCTION dbo.fn_scalar_inlinable (@val INT)
+RETURNS INT
+AS
+BEGIN
+    RETURN @val + 1;
+END
+GO
+-- Table + charge pour donner un total_worker_time mesurable (dm_exec_function_stats).
+IF OBJECT_ID('dbo.udf_t') IS NOT NULL DROP TABLE dbo.udf_t;
+CREATE TABLE dbo.udf_t (id INT IDENTITY(1,1) PRIMARY KEY, v INT);
+GO
+INSERT INTO dbo.udf_t (v) SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_columns;
+GO
+SELECT COUNT(*) AS udf_calls FROM dbo.udf_t WHERE dbo.fn_scalar_noninlinable(v) > 0;
+GO
+USE master;
+GO
+
+-- [PSPO-01] variantes de plan PSPO (Parameter Sensitive Plan Optimization).
+-- Prérequis : compatibilité 160, Query Store en READ_WRITE, requête paramétrée
+-- dont la distribution des valeurs est très asymétrique (199000 lignes pour k=1,
+-- 1 ligne pour k=500) : le moteur crée un plan dispatcher et des variantes,
+-- exposés par sys.query_store_query_variant. Sur blitz_plan_db (compat 160).
+SET NOCOUNT ON;
+GO
+BEGIN TRY
+    ALTER DATABASE blitz_plan_db SET COMPATIBILITY_LEVEL = 160;
+    ALTER DATABASE blitz_plan_db SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
+END TRY
+BEGIN CATCH
+    PRINT 'PSPO setup ignoré : ' + ERROR_MESSAGE();
+END CATCH
+GO
+USE blitz_plan_db;
+GO
+IF OBJECT_ID('dbo.pspo_t') IS NOT NULL DROP TABLE dbo.pspo_t;
+CREATE TABLE dbo.pspo_t (id INT IDENTITY(1,1) PRIMARY KEY, k INT, pad CHAR(100));
+GO
+;WITH n AS (
+    SELECT TOP (200000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS r
+    FROM sys.all_columns a CROSS JOIN sys.all_columns b
+)
+INSERT INTO dbo.pspo_t (k, pad)
+SELECT CASE WHEN r <= 199000 THEN 1 ELSE (r % 1000) + 2 END, 'x' FROM n;
+GO
+CREATE INDEX ix_pspo_t_k ON dbo.pspo_t(k);
+GO
+-- Deux cardinalités opposées : k=1 (dense) et k=500 (rare) → dispatcher PSPO.
+EXEC sp_executesql N'SELECT COUNT(*) FROM dbo.pspo_t WHERE k = @k', N'@k int', @k = 1;
+EXEC sp_executesql N'SELECT COUNT(*) FROM dbo.pspo_t WHERE k = @k', N'@k int', @k = 1;
+EXEC sp_executesql N'SELECT COUNT(*) FROM dbo.pspo_t WHERE k = @k', N'@k int', @k = 1;
+EXEC sp_executesql N'SELECT COUNT(*) FROM dbo.pspo_t WHERE k = @k', N'@k int', @k = 500;
+EXEC sp_executesql N'SELECT COUNT(*) FROM dbo.pspo_t WHERE k = @k', N'@k int', @k = 500;
+EXEC sp_executesql N'SELECT COUNT(*) FROM dbo.pspo_t WHERE k = @k', N'@k int', @k = 500;
+GO
+USE master;
+GO
+
 PRINT 'seed-ALL.sql terminé — 4 faiblesses L11.1 (ADR/PVS/CDC/VLF)' +
       ' + 2 faiblesses L11.2 (réplication)' +
       ' + 3 faiblesses L11.3 (Columnstore/Hekaton/Schedulers)' +
+      ' + faiblesses L11.4 (TLS/TDS, CHECKDB, TempDB, UDF non inlinable, PSPO)' +
       ' + faiblesses des sections 1-11';
 GO

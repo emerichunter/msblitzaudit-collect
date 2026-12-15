@@ -243,6 +243,73 @@ FOR JSON PATH
 GO
 
 -- ============================================================
+-- §8b : TEMPDB — occupation de l'espace (version store) et métadonnées
+--  mémoire-optimisées (L11.4).
+--  - sys.dm_db_file_space_usage : occupation par type d'allocation ; sous
+--    tempdb, la ligne version_store_reserved_page_count mesure le version store
+--    (source de gonflement sous RCSI/ADR/snapshot).
+--  - sys.dm_db_session_space_usage : allocation par session (top consommatrices).
+--  ZERO-KNOWLEDGE : compteurs de pages uniquement, aucune donnée de session.
+--  Les DMV existent depuis SQL 2008 : section émise sans sonde de colonne.
+-- ============================================================
+SELECT ISNULL((
+SELECT
+    SUM(fus.unallocated_extent_page_count)        AS unallocated_extent_page_count,
+    SUM(fus.user_object_reserved_page_count)      AS user_object_reserved_page_count,
+    SUM(fus.internal_object_reserved_page_count)  AS internal_object_reserved_page_count,
+    SUM(fus.version_store_reserved_page_count)    AS version_store_reserved_page_count,
+    SUM(fus.mixed_extent_page_count)              AS mixed_extent_page_count,
+    COUNT(*)                                      AS file_count
+FROM tempdb.sys.dm_db_file_space_usage fus
+WHERE fus.database_id = 2
+FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+), '{}') AS sections;
+GO
+
+-- Sessions les plus consommatrices d'espace tempdb (allocation courante).
+SELECT ISNULL((
+SELECT TOP 10
+    su.session_id,
+    su.user_objects_alloc_page_count,
+    su.user_objects_dealloc_page_count,
+    su.internal_objects_alloc_page_count,
+    su.internal_objects_dealloc_page_count
+FROM tempdb.sys.dm_db_session_space_usage su
+WHERE su.database_id = 2
+ORDER BY (su.user_objects_alloc_page_count + su.internal_objects_alloc_page_count) DESC
+FOR JSON PATH
+), '[]') AS sections;
+GO
+
+-- Mémoire-optimisées tempdb : la DMV sys.dm_db_xtp_memory_consumers peut être
+-- absente des éditions sans In-Memory OLTP ; on la sonde. La métadonnée
+-- « memory_optimized_tempdb_metadata » (config 'tempdb metadata memory-optimized')
+-- est lue via sys.configurations ci-dessous (déjà collecté §1) — on expose ici
+-- la consommation mémoire des objets tempdb mémoire-optimisés si disponible.
+IF EXISTS (
+    SELECT 1 FROM sys.all_objects
+    WHERE name = 'dm_db_xtp_memory_consumers' AND type = 'V'
+)
+BEGIN
+    SELECT ISNULL((
+    SELECT
+        mc.memory_consumer_id,
+        mc.memory_consumer_type_desc,
+        mc.memory_consumer_desc,
+        mc.object_id,
+        mc.allocated_bytes,
+        mc.used_bytes
+    FROM tempdb.sys.dm_db_xtp_memory_consumers mc
+    FOR JSON PATH
+    ), '[]') AS sections;
+END
+ELSE
+BEGIN
+    SELECT '{"_family":"tempdb_memory_optimized","_present":false,"_reason":"dm_db_xtp_memory_consumers absent (édition sans In-Memory OLTP)"}' AS sections;
+END
+GO
+
+-- ============================================================
 -- §9 : TRACE FLAGS ACTIFS
 --  On exporte la liste des numéros, PAS de littéraux de configuration.
 -- ============================================================

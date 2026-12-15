@@ -156,13 +156,16 @@ mssql_audit_<instance>_<horodatage>/
 │   ├── linked_servers.json    ← présence/absence de mapping, jamais le mdp
 │   ├── wait_stats.json        ← top waits (bénins exclus)
 │   ├── tempdb_files.json      ← fichiers tempdb, autogrowth
+│   ├── tempdb_file_space.json ← occupation tempdb par type (version store, objets user/internal)
+│   ├── tempdb_session_space.json ← top sessions consommatrices d'espace tempdb
+│   ├── tempdb_memory_optimized.json ← consommateurs mémoire des objets tempdb mémoires (DMV XTP)
 │   ├── memory_clerks.json     ← top clerks, PLE
 │   ├── adr_pvs.json           ← PVS persistant ADR + flags CDC/ADR (SQL 2019+)
 │   ├── schedulers.json        ← schedulers VISIBLE ONLINE (runnable/workers/IO)
 │   ├── numa_nodes.json        ← agrégat des mêmes compteurs par nœud NUMA
 │   └── ...
 ├── databases/
-│   ├── catalog_db_<base>.json ← objets, index, stats, options de base (dont is_cdc_enabled, is_accelerated_database_recovery_on, is_memory_optimized)
+│   ├── catalog_db_<base>.json ← objets, index, stats, options de base (dont is_cdc_enabled, is_accelerated_database_recovery_on, is_memory_optimized, last_good_checkdb_time), UDF scalaires (is_inlineable, inline_type, SQL 2019+), stats d'exécution des fonctions (dm_exec_function_stats), variantes de plan PSPO (query_store_query_variant, SQL 2022+), connexions (protocol_version = TDS 8.0 strict si 0x08000000)
 │   ├── stat_db_<base>.json    ← usage index, missing index, fragmentation, VLF (nombre + taille max)
 │   ├── columnstore_db_<base>.json ← row groups Columnstore (total_rows/deleted_rows, trim reason ; DMV SQL 2016+)
 │   ├── xtp_db_<base>.json     ← index hash Hekaton (buckets, chaînes ; DMV SQL 2014+)
@@ -173,6 +176,7 @@ mssql_audit_<instance>_<horodatage>/
 ├── hadr/
 │   ├── ag_topology.json       ← AG, réplicas, listeners (dont is_contained, SQL 2022+)
 │   ├── replica_states.json    ← files de synchro + low_water_mark_for_ghosts (SQL 2019+)
+│   ├── auto_page_repair.json  ← réparations automatiques de pages (sys.dm_hadr_auto_page_repair)
 │   └── mirroring.json         ← mirroring (déprécié)
 └── repl/                      ← présent seulement si réplication configurée
     ├── publications.json      ← immediate_sync, allow_anonymous, articles

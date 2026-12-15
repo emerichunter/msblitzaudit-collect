@@ -28,6 +28,11 @@ DECLARE @adr_expr NVARCHAR(128) =
     CASE WHEN @db_has_adr = 1
          THEN N'd.is_accelerated_database_recovery_on'
          ELSE N'CAST(NULL AS BIT)' END;
+-- last_good_checkdb_time (L11.4) : horodatage de la dernière DBCC CHECKDB réussie.
+-- Exposé par DATABASEPROPERTYEX(<db>,'LastGoodCheckDbTime') (SQL 2016 SP2+ ; la
+-- sentinelle 1900-01-01 signifie « jamais exécutée »). On ne peut pas citer la
+-- colonne sys.databases (elle n'existe pas sur toutes les versions) — la
+-- fonction, elle, est disponible et renvoie NULL si non supportée.
 DECLARE @db_sql NVARCHAR(MAX) = N'
 SELECT ISNULL((
 SELECT
@@ -45,9 +50,11 @@ SELECT
     d.is_subscribed,
     d.is_cdc_enabled,
     ' + @adr_expr + N' AS is_accelerated_database_recovery_on,
+    DATABASEPROPERTYEX(DB_NAME(), ''LastGoodCheckDbTime'') AS last_good_checkdb_time,
     d.state_desc,
     d.snapshot_isolation_state_desc,
     d.is_read_committed_snapshot_on,
+    d.target_recovery_time_in_seconds,
     sp.name AS owner_name,
     sp.type_desc AS owner_type_desc,
     -- scoped configurations (SQL 2016+, sondées dynamiquement)
@@ -238,19 +245,79 @@ GO
 -- §5 : UDF SCALAIRES — comptage par type (zero-knowledge)
 --  On exporte le nom de fonction + propriété, PAS le corps
 -- ============================================================
+-- is_inlineable / inline_type (L11.4) : exposés par sys.sql_modules sur SQL 2019+
+-- (inlining scalaire). Sondés : une colonne absente vaut NULL. is_inlineable = 1
+-- signifie que la fonction EST éligible à l'inlining automatique ; inline_type
+-- distingue NONE / SCALAR_UDF_INLINING (le mode effectif).
+DECLARE @fn_inline_expr NVARCHAR(128) =
+    CASE WHEN COL_LENGTH('sys.sql_modules','is_inlineable') IS NOT NULL
+         THEN N'm.is_inlineable'
+         ELSE N'CAST(NULL AS BIT)' END;
+DECLARE @fn_inlinetype_expr NVARCHAR(128) =
+    CASE WHEN COL_LENGTH('sys.sql_modules','inline_type') IS NOT NULL
+         THEN N'm.inline_type'
+         ELSE N'CAST(NULL AS INT)' END;
+DECLARE @fn_schemabound_expr NVARCHAR(128) =
+    CASE WHEN COL_LENGTH('sys.sql_modules','is_schema_bound') IS NOT NULL
+         THEN N'm.is_schema_bound'
+         ELSE N'CAST(NULL AS BIT)' END;
+DECLARE @fn_sql NVARCHAR(MAX) = N'
 SELECT ISNULL((
 SELECT
     s.name   AS schema_name,
     o.name   AS function_name,
     o.type_desc,
     o.create_date,
-    o.modify_date
+    o.modify_date,
+    ' + @fn_inline_expr + N' AS is_inlineable,
+    ' + @fn_inlinetype_expr + N' AS inline_type,
+    ' + @fn_schemabound_expr + N' AS is_schema_bound
 FROM sys.objects o
 JOIN sys.schemas s ON s.schema_id = o.schema_id
-WHERE o.type = 'FN'   -- Scalar Function
+LEFT JOIN sys.sql_modules m ON m.object_id = o.object_id
+WHERE o.type = ''FN''   -- Scalar Function
 ORDER BY s.name, o.name
 FOR JSON PATH
-), '[]') AS sections;
+), ''[]'') AS sections;';
+EXEC sys.sp_executesql @fn_sql;
+GO
+
+-- ============================================================
+-- §5b : STATISTIQUES D'EXÉCUTION DES FONCTIONS (L11.4)
+--  sys.dm_exec_function_stats (SQL 2016+) : temps d'exécution cumulé par
+--  fonction scalaire. Une fonction scalaire à fort total_worker_time confirme
+--  l'anti-pattern d'exécution ligne-à-ligne. ZERO-KNOWLEDGE : compteurs
+--  uniquement ; le SQL de la fonction est haché, jamais exporté.
+-- ============================================================
+IF EXISTS (
+    SELECT 1 FROM sys.all_objects
+    WHERE name = 'dm_exec_function_stats' AND type = 'V'
+)
+BEGIN
+    SELECT ISNULL((
+    SELECT
+        fs.object_id,
+        OBJECT_SCHEMA_NAME(fs.object_id, fs.database_id) AS schema_name,
+        OBJECT_NAME(fs.object_id, fs.database_id)      AS function_name,
+        fs.database_id,
+        fs.cached_time,
+        fs.last_execution_time,
+        fs.execution_count,
+        fs.total_worker_time,
+        fs.last_worker_time,
+        fs.min_worker_time,
+        fs.max_worker_time,
+        fs.total_logical_reads,
+        fs.total_physical_reads
+    FROM sys.dm_exec_function_stats fs
+    ORDER BY fs.total_worker_time DESC
+    FOR JSON PATH, INCLUDE_NULL_VALUES
+    ), '[]') AS sections;
+END
+ELSE
+BEGIN
+    SELECT '{"_family":"function_stats","_present":false,"_reason":"sys.dm_exec_function_stats absent (SQL < 2016)"}' AS sections;
+END
 GO
 
 -- ============================================================
@@ -361,13 +428,65 @@ GO
 
 -- ============================================================
 -- §10 : CONNEXIONS ACTIVES — chiffrement (snapshot, sans données)
+--  protocol_version (L11.4) : 0x08000000 = TDS 8.0 (chiffrement strict,
+--  TLS établi AVANT la négociation de connexion). Un protocol_version
+--  antérieur avec encrypt_option=TRUE est un chiffrement TLS classique (TDS 7.x
+--  sur TLS), pas TDS 8.0 strict. On distingue les deux pour le contrôle TLS-01.
+--  Colonnes sondées (protocol_version existe depuis SQL 2008 ; net_transport
+--  et auth_scheme aussi — sonde défensive).
 -- ============================================================
+DECLARE @conn_pv_expr NVARCHAR(128) =
+    CASE WHEN COL_LENGTH('sys.dm_exec_connections','protocol_version') IS NOT NULL
+         THEN N'protocol_version' ELSE N'CAST(NULL AS INT)' END;
+DECLARE @conn_nt_expr NVARCHAR(128) =
+    CASE WHEN COL_LENGTH('sys.dm_exec_connections','net_transport') IS NOT NULL
+         THEN N'net_transport' ELSE N'CAST(NULL AS NVARCHAR(40))' END;
+DECLARE @conn_as_expr NVARCHAR(128) =
+    CASE WHEN COL_LENGTH('sys.dm_exec_connections','auth_scheme') IS NOT NULL
+         THEN N'auth_scheme' ELSE N'CAST(NULL AS NVARCHAR(40))' END;
+-- TDS 8.0 strict = protocol_version 0x08000000 = 134217728.
+DECLARE @conn_sql NVARCHAR(MAX) = N'
 SELECT ISNULL((
 SELECT
     encrypt_option,
+    ' + @conn_nt_expr + N' AS net_transport,
+    ' + @conn_as_expr + N' AS auth_scheme,
+    ' + @conn_pv_expr + N' AS protocol_version,
     COUNT(*) AS conn_count
 FROM sys.dm_exec_connections
-GROUP BY encrypt_option
+GROUP BY encrypt_option,
+    ' + @conn_nt_expr + N',
+    ' + @conn_as_expr + N',
+    ' + @conn_pv_expr + N'
 FOR JSON PATH
-), '[]') AS sections;
+), ''[]'') AS sections;';
+EXEC sys.sp_executesql @conn_sql;
+GO
+
+-- ============================================================
+-- §11 : QUERY STORE — variantes PSPO (L11.4)
+--  sys.query_store_query_variant (SQL 2022+) : variantes de plan liées aux
+--  Parameter Sensitive Plan Optimization (PSPO). Chaque variante est une
+--  spécialisation de plan pour une plage de cardinalité. ZERO-KNOWLEDGE :
+--  identifiants internes du Query Store uniquement, aucun texte de requête.
+--  DMV absente (< SQL 2022) → section déclarée absente.
+-- ============================================================
+IF EXISTS (
+    SELECT 1 FROM sys.all_objects
+    WHERE name = 'query_store_query_variant' AND type = 'V'
+)
+BEGIN
+    SELECT ISNULL((
+    SELECT
+        qsv.query_variant_query_id,
+        qsv.parent_query_id,
+        qsv.dispatcher_plan_id
+    FROM sys.query_store_query_variant qsv
+    FOR JSON PATH, INCLUDE_NULL_VALUES
+    ), '[]') AS sections;
+END
+ELSE
+BEGIN
+    SELECT '{"_family":"query_store_variants","_present":false,"_reason":"sys.query_store_query_variant absent (SQL < 2022)"}' AS sections;
+END
 GO

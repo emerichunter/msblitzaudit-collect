@@ -65,6 +65,21 @@ stability and security, without extracting application data.
   aggregated per NUMA node). `is_memory_optimized` is added to the catalog
   `tables` section (probed). A `[]` is a real measurement (no columnstore/xtp
   object); only a missing DMV yields `_present:false`.
+- **TLS/TDS strict, CHECKDB, auto page repair, TempDB, UDF/PSPO**: the
+  `connections_encryption` section carries `protocol_version` and
+  `net_transport` — `protocol_version = 0x08000000` is strict TDS 8.0
+  (distinguished from classic TLS on TDS 7.x); `last_good_checkdb_time` is read
+  per database (`DATABASEPROPERTYEX(<db>,'LastGoodCheckDbTime')`); per instance
+  `tempdb_file_space.json` (`sys.dm_db_file_space_usage`: version store and
+  user/internal reservations, aggregated over tempdb files),
+  `tempdb_session_space.json` and `tempdb_memory_optimized.json`
+  (`sys.dm_db_xtp_memory_consumers`); the catalog `scalar_functions` section
+  carries `is_inlineable` / `inline_type` / `is_schema_bound` (probed, SQL
+  2019+) and a `function_stats` section
+  (`sys.dm_exec_function_stats`); a `query_store_variants` section
+  (`sys.query_store_query_variant`, SQL 2022+) lists PSPO plan variants.
+  Version-dependent sections are probed (`_present:false` + reason when absent),
+  never a silent PASS.
 
 ## What does not leave the server
 

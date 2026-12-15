@@ -1781,6 +1781,395 @@ def check_sched01(bundle):
     )
 
 
+# ---------------------------------------------------------------------------
+# Familles L11.4 : TLS/TDS strict, CHECKDB, auto page repair, TempDB, UDF/PSPO.
+# Polarité mixte, alignée sur le statut attendu de expected.tsv :
+#   * TLS-01  : « détection » — anti-pattern = une connexion non chiffrée
+#               (encrypt_option FALSE) OU une connexion chiffrée TLS qui n'est
+#               pas TDS 8.0 strict (protocol_version 0x08000000 = 134217728).
+#               NA famille si la section connections_encryption est absente
+#               (bundle antérieur à L11.4).
+#   * STAB-05 : « détection » — anti-pattern = une base dont la dernière DBCC
+#               CHECKDB réussie (last_good_checkdb_time) est absente ou vieille
+#               de plus de 7 jours. NA famille si la colonne n'est pas collectée.
+#   * AG-10   : « détection » — anti-pattern = un événement de réparation
+#               automatique de pages (sys.dm_hadr_auto_page_repair) : une page
+#               corrompue a été détectée et réparée. NA conditionnel si HADR
+#               non mesuré.
+#   * PERF-13 : « détection » — anti-pattern = asymétrie des fichiers de données
+#               tempdb : nombre de fichiers ROWS != nombre de cœurs, tailles
+#               inégales, ou croissance en pourcentage.
+#   * PERF-14 : « détection » — anti-pattern = version store tempdb réservé au
+#               delà du seuil (sys.dm_db_file_space_usage).
+#   * PERF-15 : « détection » — anti-pattern = une UDF scalaire T-SQL non
+#               INLINEABLE (is_inlineable = 0) : exécution ligne-à-ligne.
+#   * PSPO-01 : « détection » — anti-pattern = des variantes de plan PSPO
+#               (sys.query_store_query_variant) au-delà du seuil. NA famille si
+#               la DMV est absente (< SQL 2022 / Query Store désactivé).
+# Seuils documentés (mesurés sur bundle de référence SQL 2022) :
+#   * TDS_STRICT_PROTOCOL = 0x08000000 (134217728) = TDS 8.0.
+#   * STAB-05 : fraîcheur CHECKDB = 7 jours.
+#   * AG-10 : toute entrée de réparation = défaut mesuré (> AG_AUTO_PAGE_REPAIR_MAX).
+#   * PERF-13 : croissance en % interdite ; tailles inégales tolérées à 2x.
+#   * PERF-14 : version store > 20 % des pages tempdb réservées.
+#   * PSPO-01 : variantes PSPO > PSPO_VARIANTS_MAX (0 = toute variante signalée,
+#               non — seuil 1 : au moins une variante de plan indique un
+#               dispatcher PSPO ; le risque est un plan dispatcher mal estimé).
+# ---------------------------------------------------------------------------
+
+TDS_STRICT_PROTOCOL = 0x08000000  # 134217728 = TDS 8.0 (chiffrement strict)
+CHECKDB_MAX_AGE_DAYS = 7
+AG_AUTO_PAGE_REPAIR_MAX = 0
+TEMPDB_SIZE_RATIO_MAX = 2.0
+TEMPDB_VERSION_STORE_SHARE_MAX = 0.20
+PSPO_VARIANTS_MAX = 0
+
+
+def connections_encryption_rows(bundle):
+    """Concatène la section connections_encryption de tous les catalog_db_*.json.
+
+    Renvoie (lignes, raison_absence). Une section absente de tous les fichiers
+    est une famille non collectée (None) -> NA famille TLS-01. Une section
+    présente même vide n'est jamais un ensemble de lignes : on renvoie [] comme
+    mesure.
+    """
+    files = json_files(bundle, "catalog_db_*.json")
+    if not files:
+        return None, "aucun fichier catalog_db_*.json"
+    rows = []
+    present = False
+    for path in files:
+        data, err = load_json(bundle, path.name)
+        if err or not isinstance(data, dict):
+            continue
+        value = data.get("connections_encryption")
+        if isinstance(value, dict) and value.get("_present") is False:
+            continue
+        if isinstance(value, list):
+            present = True
+            rows.extend(value)
+    if not present:
+        return None, "section connections_encryption absente des catalogues (bundle antérieur à L11.4)"
+    # Un bundle antérieur à L11.4 porte connections_encryption mais SANS le champ
+    # protocol_version (ajouté en L11.4) : la famille n'est pas exploitable → NA
+    # famille motivé (préserve les compteurs des bundles antérieurs).
+    if not any("protocol_version" in row for row in rows):
+        return None, "protocol_version absent de connections_encryption (bundle antérieur à L11.4)"
+    return rows, None
+
+
+def check_tls01(bundle):
+    """TLS-01 : connexion non chiffrée ou chiffrement non strict (TDS 8.0).
+
+    Polarité « détection » : renvoie True quand au moins une connexion mesurée
+    n'est pas chiffrée (encrypt_option FALSE) OU qu'aucune connexion n'atteint
+    TDS 8.0 strict (protocol_version = 0x08000000). Les deux cas distinguent
+    « chiffré TLS classique » de « TDS 8.0 strict ». NA famille si la section
+    n'est pas collectée.
+    """
+    rows, reason = connections_encryption_rows(bundle)
+    if reason:
+        return None, reason
+    if not rows:
+        return None, "connections_encryption mesuré mais vide (aucune connexion active)"
+    plaintext = []
+    strict = 0
+    encrypted_total = 0
+    for row in rows:
+        enc = str(row.get("encrypt_option") or "").upper()
+        count = as_int(row.get("conn_count")) or 0
+        pv = as_int(row.get("protocol_version"))
+        if enc == "TRUE":
+            encrypted_total += count
+            if pv == TDS_STRICT_PROTOCOL:
+                strict += count
+        elif enc in ("FALSE", ""):
+            plaintext.append((row.get("net_transport"), enc or "NULL", count))
+    if plaintext:
+        sample = "; ".join(
+            f"transport={t} encrypt_option={e} conns={c}" for t, e, c in plaintext[:3]
+        )
+        return True, (
+            f"{len(plaintext)} groupe(s) de connexion non chiffrée : {sample} "
+            f"(TDS 8.0 strict requis)"
+        )
+    if strict == 0:
+        return True, (
+            f"{len(rows)} groupe(s) de connexion, {encrypted_total} chiffrée(s) TLS "
+            f"mais aucune en TDS 8.0 strict (protocol_version 0x08000000)"
+        )
+    return False, (
+        f"{len(rows)} groupe(s) de connexion ; {strict}/{encrypted_total} en TDS 8.0 strict"
+    )
+
+
+def check_stab05(bundle):
+    """STAB-05 : base sans DBCC CHECKDB récente (fraîcheur > 7 jours).
+
+    Polarité « détection » : renvoie True quand au moins une base du manifeste a
+    un last_good_checkdb_time NULL (jamais exécuté) ou vieux de plus de
+    CHECKDB_MAX_AGE_DAYS. NA famille si la colonne n'est pas collectée (bundle
+    antérieur à L11.4).
+    """
+    files = json_files(bundle, "catalog_db_*.json")
+    if not files:
+        return None, "aucun fichier catalog_db_*.json"
+    field_seen = False
+    problems = []
+    for path in files:
+        data, err = load_json(bundle, path.name)
+        if err or not isinstance(data, dict):
+            continue
+        opts = db_options_of(data)
+        name = opts.get("name") or path.stem[len("catalog_db_"):]
+        if "last_good_checkdb_time" not in opts:
+            continue
+        field_seen = True
+        moment = parse_backup_datetime(opts.get("last_good_checkdb_time"))
+        if moment is None:
+            problems.append(f"{name}=aucune DBCC CHECKDB")
+        else:
+            age = (datetime.now(timezone.utc).replace(tzinfo=None) - moment).days
+            if age > CHECKDB_MAX_AGE_DAYS:
+                problems.append(f"{name}=CHECKDB il y a {age} j")
+    if not field_seen:
+        return None, "last_good_checkdb_time absent des catalogues (bundle antérieur à L11.4)"
+    if problems:
+        return True, (
+            f"{len(problems)} base(s) sans CHECKDB récente "
+            f"(> {CHECKDB_MAX_AGE_DAYS} j) : " + "; ".join(problems[:5])
+        )
+    return False, f"{len(files)} catalogue(s) ; DBCC CHECKDB < {CHECKDB_MAX_AGE_DAYS} j partout"
+
+
+def auto_page_repair_rows(bundle):
+    """Charge hadr/auto_page_repair.json -> (lignes, raison_absence)."""
+    data, reason = measured_family(bundle, "hadr/auto_page_repair.json")
+    if reason:
+        return None, reason
+    return rows_of(data), None
+
+
+def check_ag10(bundle):
+    """AG-10 : réparation automatique de pages mesurée (page corrompue réparée).
+
+    Polarité « détection » : renvoie True quand au moins une entrée de
+    sys.dm_hadr_auto_page_repair est mesurée (une page corrompue a été détectée
+    et réparée sur un réplica secondaire). NA conditionnel si HADR non mesuré.
+    """
+    rows, reason = auto_page_repair_rows(bundle)
+    if reason:
+        return None, reason
+    if len(rows) > AG_AUTO_PAGE_REPAIR_MAX:
+        sample = "; ".join(
+            f"{r.get('database_name')}/file={r.get('file_id')} page={r.get('page_id')} "
+            f"status={r.get('page_status')}"
+            for r in rows[:3]
+        )
+        return True, (
+            f"{len(rows)} réparation(s) automatique(s) de page : {sample}"
+        )
+    return False, "0 réparation automatique de page (aucune corruption détectée)"
+
+
+def tempdb_file_space_rows(bundle):
+    """Charge la section tempdb_file_space -> (objet, raison_absence).
+
+    La collecte émet un objet unique (WITHOUT_ARRAY_WRAPPER) : sommes des pages
+    réservées sur tous les fichiers de tempdb. Un tableau à un élément est aussi
+    accepté (compatibilité).
+    """
+    data, reason = measured_family(bundle, "instance/tempdb_file_space.json")
+    if reason:
+        return None, reason
+    if isinstance(data, dict):
+        if isinstance(data.get("rows"), list):
+            rows = data["rows"]
+            return (rows[0] if rows else None), None
+        return data, None
+    if isinstance(data, list):
+        return (data[0] if data else None), None
+    return None, "tempdb_file_space de format inattendu"
+
+
+def check_perf13(bundle):
+    """PERF-13 : asymétrie des fichiers de données tempdb.
+
+    Polarité « détection » : renvoie True quand le nombre de fichiers ROWS de
+    tempdb diffère du nombre de cœurs, que leurs tailles sont inégales
+    (ratio > TEMPDB_SIZE_RATIO_MAX), ou qu'une croissance est en pourcentage.
+    NA famille si la section L11.4 tempdb_file_space est absente (bundle
+    antérieur à L11.4) : le contrôle est indexé sur la famille TempDB L11.4 pour
+    préserver les compteurs des bundles antérieurs.
+    """
+    # Marqueur de schéma L11.4 : la section tempdb_file_space n'existe qu'à
+    # partir de L11.4. Son absence => bundle antérieur => NA famille.
+    _, space_reason = tempdb_file_space_rows(bundle)
+    if space_reason:
+        return None, "section tempdb_file_space absente (bundle antérieur à L11.4)"
+    data, reason = measured_family(bundle, "instance/tempdb_files.json")
+    if reason:
+        return None, reason
+    rows = rows_of(data)
+    data_files = [r for r in rows if str(r.get("type_desc") or "").upper() == "ROWS"]
+    if not data_files:
+        return None, "aucun fichier de données tempdb mesuré"
+    # Nombre de cœurs : sys_info (cpu_count), sinon schedulers visibles.
+    cores = None
+    sysinfo, _ = measured_family(bundle, "instance/sys_info.json")
+    if isinstance(sysinfo, dict):
+        cores = as_int(sysinfo.get("cpu_count"))
+    if cores is None:
+        sched, _ = measured_family(bundle, "instance/schedulers.json")
+        core_rows = rows_of(sched) if sched is not None else []
+        vis = [r for r in core_rows if str(r.get("status") or "").upper() == "VISIBLE ONLINE"]
+        cores = len(vis) or None
+    problems = []
+    if cores is not None and len(data_files) != cores:
+        # tempdb doit avoir un fichier de données par cœur (jusqu'à 8) sur une
+        # instance initialisée proprement ; un écart signale un sous/sur-dimension.
+        problems.append(f"{len(data_files)} fichier(s) ROWS pour {cores} cœur(s)")
+    sizes = [as_float(r.get("size_mb")) for r in data_files]
+    sizes = [s for s in sizes if s > 0]
+    if len(sizes) >= 2:
+        ratio = max(sizes) / min(sizes)
+        if ratio > TEMPDB_SIZE_RATIO_MAX:
+            problems.append(
+                f"tailles inégales (min={min(sizes):.0f} Mo max={max(sizes):.0f} Mo, "
+                f"x{ratio:.1f})"
+            )
+    pct = [r.get("name") for r in data_files if r.get("is_percent_growth")]
+    if pct:
+        problems.append("croissance en pourcentage : " + ", ".join(str(n) for n in pct))
+    if problems:
+        return True, "; ".join(problems)
+    return False, (
+        f"{len(data_files)} fichier(s) ROWS ; tailles homogènes et croissance fixe"
+        + (f" pour {cores} cœur(s)" if cores is not None else "")
+    )
+
+
+def check_perf14(bundle):
+    """PERF-14 : version store tempdb réservé au-delà du seuil.
+
+    Polarité « détection » : renvoie True quand la part du version store dans
+    les pages réservées de tempdb (sys.dm_db_file_space_usage) dépasse
+    TEMPDB_VERSION_STORE_SHARE_MAX. NA famille si la section est absente.
+    """
+    row, reason = tempdb_file_space_rows(bundle)
+    if reason:
+        return None, reason
+    if not isinstance(row, dict):
+        return None, "tempdb_file_space mesuré mais vide"
+    version_store = as_int(row.get("version_store_reserved_page_count")) or 0
+    user_obj = as_int(row.get("user_object_reserved_page_count")) or 0
+    internal_obj = as_int(row.get("internal_object_reserved_page_count")) or 0
+    total_reserved = version_store + user_obj + internal_obj
+    if total_reserved <= 0:
+        return False, "aucune page tempdb réservée (version store nul)"
+    share = version_store / total_reserved
+    detail = (
+        f"version store={version_store} pages ({share:.1%}) sur {total_reserved} "
+        f"pages réservées ; seuil {TEMPDB_VERSION_STORE_SHARE_MAX:.0%}"
+    )
+    return share > TEMPDB_VERSION_STORE_SHARE_MAX, detail
+
+
+def scalar_function_rows(bundle):
+    """Concatène la section scalar_functions de tous les catalog_db_*.json."""
+    files = json_files(bundle, "catalog_db_*.json")
+    if not files:
+        return None, "aucun fichier catalog_db_*.json"
+    rows = []
+    present = False
+    for path in files:
+        data, err = load_json(bundle, path.name)
+        if err or not isinstance(data, dict):
+            continue
+        value = data.get("scalar_functions")
+        if isinstance(value, dict) and value.get("_present") is False:
+            continue
+        if isinstance(value, list):
+            present = True
+            rows.extend(value)
+    if not present:
+        return None, "section scalar_functions absente des catalogues"
+    return rows, None
+
+
+def check_perf15(bundle):
+    """PERF-15 : UDF scalaire T-SQL non inlinable (is_inlineable = 0).
+
+    Polarité « détection » : renvoie True quand une UDF scalaire mesurée n'est
+    pas éligible à l'inlining automatique (SQL 2019+) — exécution ligne-à-ligne
+    garantie. NA famille si la colonne is_inlineable n'est pas collectée (bundle
+    antérieur à L11.4 / version < 2019).
+    """
+    rows, reason = scalar_function_rows(bundle)
+    if reason:
+        return None, reason
+    field_seen = False
+    hits = []
+    for row in rows:
+        if "is_inlineable" not in row:
+            continue
+        value = row.get("is_inlineable")
+        if value is None:
+            continue
+        field_seen = True
+        if not value:
+            hits.append(f"{row.get('schema_name')}.{row.get('function_name')}")
+    if not field_seen:
+        return None, "is_inlineable absent des catalogues (bundle antérieur à L11.4 / SQL < 2019)"
+    if hits:
+        return True, (
+            f"{len(hits)} UDF scalaire(s) non inlinable(s) : " + ", ".join(hits[:5])
+        )
+    return False, f"{len(rows)} UDF scalaire(s) mesurée(s) ; toutes inlinables"
+
+
+def query_store_variant_rows(bundle):
+    """Concatène la section query_store_variants de tous les catalog_db_*.json."""
+    files = json_files(bundle, "catalog_db_*.json")
+    if not files:
+        return None, "aucun fichier catalog_db_*.json"
+    rows = []
+    present = False
+    for path in files:
+        data, err = load_json(bundle, path.name)
+        if err or not isinstance(data, dict):
+            continue
+        value = data.get("query_store_variants")
+        if isinstance(value, dict) and value.get("_present") is False:
+            continue
+        if isinstance(value, list):
+            present = True
+            rows.extend(value)
+    if not present:
+        return None, "section query_store_variants absente des catalogues (SQL < 2022)"
+    return rows, None
+
+
+def check_pspo01(bundle):
+    """PSPO-01 : variantes de plan PSPO (sys.query_store_query_variant).
+
+    Polarité « détection » : renvoie True quand le nombre de variantes PSPO
+    dépasse PSPO_VARIANTS_MAX. Une variante traduit un dispatcher PSPO : utile
+    à auditer (plan dispatcher mal estimé possible). NA famille si la DMV est
+    absente (SQL < 2022 / Query Store désactivé).
+    """
+    rows, reason = query_store_variant_rows(bundle)
+    if reason:
+        return None, reason
+    if len(rows) > PSPO_VARIANTS_MAX:
+        sample = "; ".join(
+            f"variant_query={r.get('query_variant_query_id')} parent={r.get('parent_query_id')}"
+            for r in rows[:3]
+        )
+        return True, f"{len(rows)} variante(s) PSPO : {sample}"
+    return False, "0 variante PSPO mesurée"
+
+
 CHECKS = {
     "SEC-01": check_sec01,
     "SEC-02": check_sec02,
@@ -1834,6 +2223,13 @@ CHECKS = {
     "CS-02": check_cs02,
     "XTP-01": check_xtp01,
     "SCHED-01": check_sched01,
+    "TLS-01": check_tls01,
+    "STAB-05": check_stab05,
+    "AG-10": check_ag10,
+    "PERF-13": check_perf13,
+    "PERF-14": check_perf14,
+    "PERF-15": check_perf15,
+    "PSPO-01": check_pspo01,
 }
 
 # Contrôles conditionnels : évalués seulement quand une availability group est
@@ -1841,6 +2237,7 @@ CHECKS = {
 # dans le compteur « ignorés », qui reste le reflet des NA statiques d'expected).
 AG_CHECK_IDS = frozenset({
     "AG-01", "AG-02", "AG-03", "AG-04", "AG-05", "AG-06", "AG-07", "AG-08",
+    "AG-10",
 })
 
 # Contrôles des familles plans/histogrammes : absents d'un bundle ancien, ils
@@ -1864,6 +2261,22 @@ REPL_FAMILY_IDS = frozenset({"REPL-01", "REPL-02"})
 # famille. SCHED-01 dépend de la section schedulers (NA conditionnel si le
 # relevé manque, jamais PASS silencieux).
 CS_XTP_FAMILY_IDS = frozenset({"CS-01", "CS-02", "XTP-01"})
+
+# Contrôles L11.4 — familles version-dépendantes :
+#   * TLS-01  : connections_encryption (avec protocol_version) absente d'un
+#               bundle antérieur à L11.4 → NA famille.
+#   * STAB-05 : colonne last_good_checkdb_time absente (bundle antérieur) →
+#               NA famille.
+#   * PERF-14 : section tempdb_file_space absente → NA famille.
+#   * PERF-15 : colonne is_inlineable absente (SQL < 2019 / bundle antérieur)
+#               → NA famille.
+#   * PSPO-01 : DMV query_store_query_variant absente (SQL < 2022 / Query Store
+#               désactivé) → NA famille.
+# PERF-13 dépend de tempdb_files (collecté depuis l'origine) : NA conditionnel,
+# jamais un PASS silencieux. AG-10 est un contrôle AG (NA conditionnel sans AG).
+L11_4_FAMILY_IDS = frozenset({
+    "TLS-01", "STAB-05", "PERF-13", "PERF-14", "PERF-15", "PSPO-01",
+})
 
 
 def read_expected(path):
@@ -1946,7 +2359,8 @@ def main(argv=None):
         found, detail = check(bundle)
         if found is None:
             if (check_id in PLAN_STAT_IDS or check_id in ADR_FAMILY_IDS
-                    or check_id in REPL_FAMILY_IDS or check_id in CS_XTP_FAMILY_IDS):
+                    or check_id in REPL_FAMILY_IDS or check_id in CS_XTP_FAMILY_IDS
+                    or check_id in L11_4_FAMILY_IDS):
                 family_na += 1
                 if not args.quiet:
                     print(
@@ -1982,7 +2396,7 @@ def main(argv=None):
     if family_na:
         print(
             f"  {family_na} contrôle(s) en NA famille absente "
-            "(plans/histogrammes/ADR-PVS non collectés)"
+            "(plans/histogrammes/ADR-PVS/réplication/Columnstore/L11.4 non collectés)"
         )
     if failures:
         print()
