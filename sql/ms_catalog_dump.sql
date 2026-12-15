@@ -15,6 +15,20 @@ SET QUOTED_IDENTIFIER ON;
 -- ============================================================
 -- §1 : OPTIONS DE LA BASE
 -- ============================================================
+-- is_cdc_enabled existe depuis SQL 2008 ; is_accelerated_database_recovery_on
+-- (ADR, SQL 2019+) est SONDÉE puis substituée par NULL si absente : citer une
+-- colonne absente tuerait la section entière et décalerait les suivantes.
+DECLARE @db_has_adr BIT =
+    CASE WHEN EXISTS (
+        SELECT 1 FROM sys.all_columns
+        WHERE object_id = OBJECT_ID('sys.databases')
+          AND name = 'is_accelerated_database_recovery_on'
+    ) THEN 1 ELSE 0 END;
+DECLARE @adr_expr NVARCHAR(128) =
+    CASE WHEN @db_has_adr = 1
+         THEN N'd.is_accelerated_database_recovery_on'
+         ELSE N'CAST(NULL AS BIT)' END;
+DECLARE @db_sql NVARCHAR(MAX) = N'
 SELECT ISNULL((
 SELECT
     d.name,
@@ -29,6 +43,8 @@ SELECT
     d.is_trustworthy_on,
     d.is_published,
     d.is_subscribed,
+    d.is_cdc_enabled,
+    ' + @adr_expr + N' AS is_accelerated_database_recovery_on,
     d.state_desc,
     d.snapshot_isolation_state_desc,
     d.is_read_committed_snapshot_on,
@@ -41,12 +57,13 @@ FROM sys.databases d
 LEFT JOIN sys.server_principals sp ON sp.sid = d.owner_sid
 -- scoped configs : existent sur SQL 2016+ (compatibility_level >= 130)
 LEFT JOIN sys.database_scoped_configurations sc_maxdop
-    ON sc_maxdop.name = 'MAXDOP'
+    ON sc_maxdop.name = ''MAXDOP''
 LEFT JOIN sys.database_scoped_configurations sc_lce
-    ON sc_lce.name = 'LEGACY_CARDINALITY_ESTIMATION'
+    ON sc_lce.name = ''LEGACY_CARDINALITY_ESTIMATION''
 WHERE d.name = DB_NAME()
 FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
-), '{}') AS sections;
+), ''{}'') AS sections;';
+EXEC sys.sp_executesql @db_sql;
 GO
 
 -- ============================================================

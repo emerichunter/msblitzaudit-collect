@@ -31,6 +31,15 @@ stability and security, without extracting application data.
   replaced by `?`, comments stripped, whitespace collapsed, truncated to 1200
   characters) so the report can show the shape of a query without ever
   exporting a literal.
+- **ADR / PVS / CDC / VLF**: `is_accelerated_database_recovery_on` and
+  `is_cdc_enabled` per database (probed; the ADR column is SQL 2019+), the
+  persistent version store counters
+  (`sys.dm_tran_persistent_version_store_stats`), the active snapshot
+  transactions (`sys.dm_tran_active_snapshot_database_transactions`) and the
+  log VLF size (`sys.dm_db_log_info`, `max_vlf_size_mb`/`total_vlf_size_mb`).
+  The ADR/PVS family is collected **conditionally**: on SQL Server < 2019 the
+  section is declared absent (`_present: false`) rather than emitting an empty
+  document.
 - **Schema DDL**: one schema dump per database.
 
 ## What does not leave the server

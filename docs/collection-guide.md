@@ -157,10 +157,11 @@ mssql_audit_<instance>_<horodatage>/
 │   ├── wait_stats.json        ← top waits (bénins exclus)
 │   ├── tempdb_files.json      ← fichiers tempdb, autogrowth
 │   ├── memory_clerks.json     ← top clerks, PLE
+│   ├── adr_pvs.json           ← PVS persistant ADR + flags CDC/ADR (SQL 2019+)
 │   └── ...
 ├── databases/
-│   ├── catalog_db_<base>.json ← objets, index, stats, options de base
-│   └── stat_db_<base>.json    ← usage index, missing index, fragmentation, VLF
+│   ├── catalog_db_<base>.json ← objets, index, stats, options de base (dont is_cdc_enabled, is_accelerated_database_recovery_on)
+│   └── stat_db_<base>.json    ← usage index, missing index, fragmentation, VLF (nombre + taille max)
 ├── backup/
 │   └── backupset.json         ← historique de sauvegarde agrégé
 └── agent/

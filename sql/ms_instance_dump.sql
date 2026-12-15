@@ -386,3 +386,113 @@ WHERE r.session_id > 50  -- exclure sessions système
 FOR JSON PATH
 ), '[]') AS sections;
 GO
+
+-- ============================================================
+-- §14 : ADR / PVS (Accelerated Database Recovery)
+--  - is_accelerated_database_recovery_on (sys.databases, SQL 2019+) sondé
+--  - sys.dm_tran_persistent_version_store_stats (SQL 2019+)
+--  - sys.dm_tran_active_snapshot_database_transactions (SQL 2005+)
+--  ZERO-KNOWLEDGE : compteurs et horodatages de cleaner uniquement ; aucun
+--  identifiant de transaction utilisateur (transaction_id est un numéro de
+--  séquence interne, pas une donnée métier).
+-- ============================================================
+-- Famille conditionnelle : sur SQL 2017 et antérieur, ADR et la DMV PVS
+-- sont inexistants. On DÉCLARE la famille absente (zéro mesuré) plutôt que
+-- d'émettre un document vide : chaque section doit émettre exactement un JSON.
+DECLARE @has_adr_col BIT =
+    CASE WHEN EXISTS (
+        SELECT 1 FROM sys.all_columns
+        WHERE object_id = OBJECT_ID('sys.databases')
+          AND name = 'is_accelerated_database_recovery_on'
+    ) THEN 1 ELSE 0 END;
+DECLARE @has_pvs_dmv BIT =
+    CASE WHEN EXISTS (
+        SELECT 1 FROM sys.all_objects
+        WHERE name = 'dm_tran_persistent_version_store_stats'
+          AND type = 'V'
+    ) THEN 1 ELSE 0 END;
+
+IF @has_adr_col = 1 AND @has_pvs_dmv = 1
+BEGIN
+    SELECT ISNULL((
+    SELECT
+        d.name                                    AS database_name,
+        d.is_accelerated_database_recovery_on,
+        pvs.persistent_version_store_size_kb,
+        pvs.online_index_version_store_size_kb,
+        pvs.current_aborted_transaction_count,
+        pvs.oldest_active_transaction_id,
+        pvs.oldest_aborted_transaction_id,
+        pvs.secondary_low_water_mark,
+        pvs.offrow_version_cleaner_start_time,
+        pvs.offrow_version_cleaner_end_time,
+        pvs.aborted_version_cleaner_start_time,
+        pvs.aborted_version_cleaner_end_time,
+        pvs.pvs_off_row_page_skipped_low_water_mark,
+        pvs.pvs_off_row_page_skipped_transaction_not_cleaned,
+        pvs.pvs_off_row_page_skipped_oldest_active_xdesid,
+        pvs.pvs_off_row_page_skipped_min_useful_xts,
+        pvs.pvs_off_row_page_skipped_oldest_snapshot,
+        pvs.pvs_off_row_page_skipped_oldest_aborted_xdesid
+    FROM sys.databases d
+    LEFT JOIN sys.dm_tran_persistent_version_store_stats pvs
+        ON pvs.database_id = d.database_id
+    WHERE d.database_id > 4
+      AND d.source_database_id IS NULL   -- exclure les bases d'instantané/AG secondaire
+    ORDER BY d.name
+    FOR JSON PATH, INCLUDE_NULL_VALUES
+    ), '[]') AS sections;
+END
+ELSE IF @has_adr_col = 1
+BEGIN
+    -- ADR exposé mais DMV PVS absente (transition entre versions) : on
+    -- mesure le drapeau et déclare la sous-famille de compteurs absente.
+    SELECT ISNULL((
+    SELECT
+        d.name                                    AS database_name,
+        d.is_accelerated_database_recovery_on,
+        CAST(NULL AS BIGINT) AS persistent_version_store_size_kb,
+        'dm_tran_persistent_version_store_stats_absent' AS _note
+    FROM sys.databases d
+    WHERE d.database_id > 4
+    ORDER BY d.name
+    FOR JSON PATH, INCLUDE_NULL_VALUES
+    ), '[]') AS sections;
+END
+ELSE
+BEGIN
+    SELECT '{"_family":"adr_pvs","_present":false,"_reason":"ADR/PVS absents (SQL 2019+ requis ; is_accelerated_database_recovery_on absent)"}' AS sections;
+END
+GO
+
+-- ============================================================
+-- §15 : TRANSACTIONS SNAPSHOT ACTIVES
+--  sys.dm_tran_active_snapshot_database_transactions — chaînes de version
+--  longues (source de croissance du PVS sous ADR / RCSI).
+--  ZERO-KNOWLEDGE : aucune donnée de session (session_id non exporté).
+-- ============================================================
+IF EXISTS (
+    SELECT 1 FROM sys.all_objects
+    WHERE name = 'dm_tran_active_snapshot_database_transactions'
+      AND type = 'V'
+)
+BEGIN
+    SELECT ISNULL((
+    SELECT
+        transaction_id,
+        transaction_sequence_num,
+        commit_sequence_num,
+        is_snapshot,
+        first_snapshot_sequence_num,
+        max_version_chain_traversed,
+        average_version_chain_traversed,
+        elapsed_time_seconds
+    FROM sys.dm_tran_active_snapshot_database_transactions
+    FOR JSON PATH
+    ), '[]') AS sections;
+END
+ELSE
+BEGIN
+    SELECT '{"_family":"tran_active_snapshot","_present":false,"_reason":"sys.dm_tran_active_snapshot_database_transactions absent"}' AS sections;
+END
+GO

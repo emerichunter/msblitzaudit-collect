@@ -569,6 +569,116 @@ USE master;
 GO
 
 -- =============================================================================
+-- SECTION 12 : ADR / PVS / CDC / VLF (L11.1)
+-- =============================================================================
+-- [ADR-01] base ADR (Accelerated Database Recovery) + activité PVS mesurable
+-- [ADR-03] base avec CDC ET ADR activés simultanément (conflit de maintenance)
+-- [ADR-04] base avec un nombre de VLF très élevé (grossissements répétés 1 Mo)
+-- Le PVS (persistent version store) est alimenté par des transactions versionnées
+-- sous ADR ; le cleaner est observé mais son blocage est prouvé hors ligne (gate 5).
+SET NOCOUNT ON;
+GO
+
+-- [ADR-01] base ADR avec données remuées (versions hors ligne mesurables)
+IF DB_ID('blitz_adr_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE blitz_adr_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE blitz_adr_db;
+END
+GO
+CREATE DATABASE blitz_adr_db;
+GO
+ALTER DATABASE blitz_adr_db SET RECOVERY FULL;
+GO
+ALTER DATABASE blitz_adr_db SET ACCELERATED_DATABASE_RECOVERY = ON;
+GO
+USE blitz_adr_db;
+GO
+IF OBJECT_ID('dbo.adr_pvs_tab') IS NOT NULL DROP TABLE dbo.adr_pvs_tab;
+CREATE TABLE dbo.adr_pvs_tab (
+    id      INT IDENTITY(1,1) PRIMARY KEY CLUSTERED,
+    payload CHAR(200) NOT NULL DEFAULT 'x'
+);
+GO
+INSERT INTO dbo.adr_pvs_tab (payload)
+SELECT TOP (2000) 'x' FROM sys.all_columns;
+GO
+-- Écritures versionnées : accumulent des versions hors ligne dans le PVS.
+DECLARE @i INT = 0;
+WHILE @i < 200
+BEGIN
+    UPDATE dbo.adr_pvs_tab SET payload = CAST(@i AS char(10));
+    SET @i = @i + 1;
+END
+GO
+USE master;
+GO
+
+-- [ADR-03] CDC + ADR sur la même base (coexistence à qualifier)
+IF DB_ID('blitz_cdc_adr_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE blitz_cdc_adr_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE blitz_cdc_adr_db;
+END
+GO
+CREATE DATABASE blitz_cdc_adr_db;
+GO
+ALTER DATABASE blitz_cdc_adr_db SET ACCELERATED_DATABASE_RECOVERY = ON;
+GO
+-- sp_cdc_enable_db doit s'exécuter DANS la base cible.
+BEGIN TRY
+    EXEC sys.sp_executesql N'USE blitz_cdc_adr_db; EXEC sys.sp_cdc_enable_db;';
+END TRY
+BEGIN CATCH
+    PRINT 'sp_cdc_enable_db (blitz_cdc_adr_db) ignoré : ' + ERROR_MESSAGE();
+END CATCH
+GO
+
+-- [CDC sans ADR] base CDC de référence (is_cdc_enabled=1, ADR=0)
+IF DB_ID('blitz_cdc_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE blitz_cdc_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE blitz_cdc_db;
+END
+GO
+CREATE DATABASE blitz_cdc_db;
+GO
+BEGIN TRY
+    EXEC sys.sp_executesql N'USE blitz_cdc_db; EXEC sys.sp_cdc_enable_db;';
+END TRY
+BEGIN CATCH
+    PRINT 'sp_cdc_enable_db (blitz_cdc_db) ignoré : ' + ERROR_MESSAGE();
+END CATCH
+GO
+USE master;
+GO
+
+-- [ADR-04] base à nombre de VLF très élevé (grossissements 1 Mo répétés)
+-- Le log grandit par petits incréments : chaque grossissement crée un VLF.
+IF DB_ID('blitz_vlf_db') IS NOT NULL
+BEGIN
+    ALTER DATABASE blitz_vlf_db SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE blitz_vlf_db;
+END
+GO
+CREATE DATABASE blitz_vlf_db;
+GO
+USE blitz_vlf_db;
+GO
+DECLARE @vlf_i INT = 0, @vlf_sz INT = 8, @vlf_sql NVARCHAR(200);
+WHILE @vlf_i < 130
+BEGIN
+    SET @vlf_sz = @vlf_sz + 1;
+    SET @vlf_sql = N'ALTER DATABASE blitz_vlf_db MODIFY FILE (NAME=''blitz_vlf_db_log'', SIZE='
+                 + CAST(@vlf_sz AS nvarchar(10)) + N'MB)';
+    EXEC(@vlf_sql);
+    SET @vlf_i = @vlf_i + 1;
+END
+GO
+USE master;
+GO
+
+-- =============================================================================
 -- FIN DU SEED
 -- Résumé des faiblesses plantées :
 --   SEC-01 : sa activé
@@ -597,6 +707,10 @@ GO
 --   PLAN-04 : écart estimation/réel (stats_gap, stats périmées)
 --   STAT-01 : histogramme déséquilibré (skew_table.grp=42)
 --   STAT-02 : statistiques périmées (st_stats_gap_bucket, 60 000 modifs)
+--   ADR-01 : base ADR avec PVS mesurable (blitz_adr_db, versions hors ligne)
+--   ADR-03 : CDC + ADR sur la même base (blitz_cdc_adr_db)
+--   ADR-04 : nombre de VLF très élevé (blitz_vlf_db, > 100 VLFs)
 -- =============================================================================
-PRINT 'seed-ALL.sql terminé — 26 faiblesses plantées';
+PRINT 'seed-ALL.sql terminé — 4 faiblesses L11.1 plantées (ADR/PVS/CDC/VLF)' +
+      ' + faiblesses des sections 1-11';
 GO

@@ -519,6 +519,8 @@ _parse_instance_sections() {
     "server_audits:13"
     "assemblies:14"
     "blocking_snapshot:15"
+    "adr_pvs:16"
+    "tran_active_snapshot:17"
   )
   # Utiliser python3 pour splitter les sections JSON du fichier brut
   python3 - "$raw_file" "$out_dir" "${section_map[@]}" <<'PY'

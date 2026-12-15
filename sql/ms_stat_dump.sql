@@ -282,7 +282,9 @@ SELECT ISNULL((
         DB_NAME()          AS database_name,
         COUNT(*)           AS vlf_count,
         SUM(CASE WHEN vlf_status = 2 THEN 1 ELSE 0 END) AS vlf_active,
-        SUM(CASE WHEN vlf_status = 0 THEN 1 ELSE 0 END) AS vlf_inactive
+        SUM(CASE WHEN vlf_status = 0 THEN 1 ELSE 0 END) AS vlf_inactive,
+        MAX(vlf_size_mb)   AS max_vlf_size_mb,
+        SUM(vlf_size_mb)   AS total_vlf_size_mb
     FROM sys.dm_db_log_info(DB_ID())
 FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
 ), '{}') AS sections;

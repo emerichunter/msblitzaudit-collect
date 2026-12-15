@@ -268,7 +268,8 @@ section_names = [
     'configurations','server_principals','server_roles','linked_servers',
     'wait_stats','perf_counters_key','memory_clerks','tempdb_files',
     'resource_governor_config','resource_governor_pools','trace_flags',
-    'sys_info','server_audits','assemblies','blocking_snapshot'
+    'sys_info','server_audits','assemblies','blocking_snapshot',
+    'adr_pvs','tran_active_snapshot'
 ]
 for name, chunk in zip(section_names, chunks):
     outpath = os.path.join(out_dir, name + '.json')

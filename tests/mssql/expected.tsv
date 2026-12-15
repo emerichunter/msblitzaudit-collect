@@ -43,6 +43,10 @@ PLAN-03	performance	WARN	Conversion implicite affectant le plan (PlanAffectingCo
 PLAN-04	performance	WARN	Écart estimation/réel >= x10 sur un plan exécuté au moins 2 fois
 STAT-01	performance	WARN	Histogramme fortement déséquilibré (skew_ratio >= 3, table >= 1000 lignes)
 STAT-02	performance	WARN	Statistiques périmées (modification_counter >= max(500, 20% des lignes))
+ADR-01	performance	PASS	PVS hors ligne sain (base ADR blitz_adr_db sous le seuil de 1024 Mo)
+ADR-02	performance	PASS	Cleaner ADR actif (pages hors ligne non récupérées <= 1000)
+ADR-03	stability	FAIL	Base ADR + CDC simultanés (blitz_cdc_adr_db is_accelerated_database_recovery_on=1 ET is_cdc_enabled=1)
+ADR-04	performance	FAIL	Journal fragmenté (blitz_vlf_db vlf_count > 100)
 WAIT-01	performance	PASS	Attente dominante non bénigne ≤ 10 % du wait_time_ms total (SOS_WORK_DISPATCHER/BROKER_* exclus)
 WAIT-02	performance	PASS	Attentes ciblées PAGEIOLATCH_*/WRITELOG/CXPACKET/CXCONSUMER/LCK_*/RESOURCE_SEMAPHORE ≤ 10 % du total
 MEM-01	performance	PASS	Clerk hors buffer pool ≤ 50 % de la mémoire hors buffer pool (MEMORYCLERK_SQL* ≤ 40 %)

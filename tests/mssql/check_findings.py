@@ -1096,6 +1096,217 @@ def check_agent01(bundle):
     return False, f"{len(rows)} job(s) ; tous en succès au dernier run"
 
 
+# ---------------------------------------------------------------------------
+# Familles L11.1 : ADR / PVS / CDC / VLF.
+# Polarité mixte, alignée sur le statut attendu d'expected.tsv :
+#   * ADR-01/ADR-02 : « sain » — True quand l'état est sain (aucun bloat /
+#     cleaner actif), False quand l'anti-pattern est mesuré (comme WAIT/MEM/STAB-04).
+#   * ADR-03/ADR-04 : « détection » — True quand l'anti-pattern est mesuré
+#     (comme PERF/SEC/STAB-01).
+# None -> NA « famille absente » (adr_pvs absent sur SQL < 2019, section vlf absente).
+# Seuils documentés (mesurés sur bundle de référence SQL 2022) :
+#   * ADR-01 : PVS persistant hors ligne >= 1024 Mo.
+#   * ADR-02 : cleaner bloqué — pages hors ligne non récupérées > 1000.
+#   * ADR-03 : conflit CDC + ADR sur la même base (drapeaux tous deux actifs).
+#   * ADR-04 : VLF > 100 OU VLF max > 512 Mo (fragmentation du journal).
+# ---------------------------------------------------------------------------
+
+ADR_PVS_BLOAT_KB = 1048576  # 1024 Mo
+ADR_PVS_SKIPPED_PAGES = 1000
+VLF_COUNT_MAX = 100
+VLF_SIZE_MB_MAX = 512
+
+ADR_PVS_SKIPPED_COLUMNS = (
+    "pvs_off_row_page_skipped_low_water_mark",
+    "pvs_off_row_page_skipped_transaction_not_cleaned",
+    "pvs_off_row_page_skipped_oldest_active_xdesid",
+    "pvs_off_row_page_skipped_min_useful_xts",
+    "pvs_off_row_page_skipped_oldest_snapshot",
+    "pvs_off_row_page_skipped_oldest_aborted_xdesid",
+)
+
+
+def adr_pvs_rows(bundle):
+    """Charge instance/adr_pvs.json -> (lignes, raison_absence)."""
+    data, reason = measured_family(bundle, "instance/adr_pvs.json")
+    if reason:
+        return None, reason
+    return rows_of(data), None
+
+
+def offline_pvs_kb(row):
+    """PVS hors ligne = PVS persistant moins la partie index en ligne."""
+    total = as_int(row.get("persistent_version_store_size_kb"))
+    online = as_int(row.get("online_index_version_store_size_kb")) or 0
+    if total is None:
+        return None
+    return max(total - online, 0)
+
+
+def vlf_entries(bundle):
+    """Concatène les sections vlf_count de tous les stat_db_*.json.
+
+    Renvoie None (NA famille) si la section est absente OU si aucun fichier ne
+    porte la taille VLF (`max_vlf_size_mb`) : c'est une section d'un ancien
+    schéma de bundle, le contrôle ADR-04 ne peut pas conclure.
+    """
+    files = json_files(bundle, "stat_db_*.json")
+    if not files:
+        return None, "aucun fichier stat_db_*.json"
+    entries = []
+    present = False
+    enriched = False
+    for path in files:
+        data, err = load_json(bundle, path.name)
+        if err or not isinstance(data, dict):
+            continue
+        value = data.get("vlf_count")
+        if isinstance(value, dict) and value.get("_present") is False:
+            continue
+        if isinstance(value, dict):
+            present = True
+            entries.append(value)
+            if value.get("max_vlf_size_mb") is not None:
+                enriched = True
+    if not present:
+        return None, "section vlf_count absente de tous les stat_db_*.json"
+    if not enriched:
+        return None, "section vlf_count sans taille VLF (schéma de bundle antérieur à L11.1)"
+    return entries, None
+
+
+def check_adr01(bundle):
+    """ADR-01 : PVS hors ligne sain (aucun bloat / défaut de purge ADR).
+
+    Polarité « sain » (comme WAIT/MEM/STAB-04) : renvoie True quand aucun PVS
+    hors ligne ne dépasse le seuil, False quand un bloat est mesuré. NA famille
+    si la famille adr_pvs est absente.
+    """
+    rows, reason = adr_pvs_rows(bundle)
+    if reason:
+        return None, reason
+    hits = []
+    for row in rows:
+        if not row.get("is_accelerated_database_recovery_on"):
+            continue
+        offline = offline_pvs_kb(row)
+        if offline is not None and offline >= ADR_PVS_BLOAT_KB:
+            hits.append((row.get("database_name"), offline))
+    adr = [r for r in rows if r.get("is_accelerated_database_recovery_on")]
+    if hits:
+        sample = "; ".join(f"{name}={kb} Ko" for name, kb in hits[:3])
+        return False, (
+            f"{len(hits)} base(s) ADR avec PVS hors ligne >= "
+            f"{ADR_PVS_BLOAT_KB} Ko : {sample}"
+        )
+    return True, (
+        f"{len(rows)} base(s) mesurée(s), {len(adr)} ADR ; aucun PVS hors ligne "
+        f">= {ADR_PVS_BLOAT_KB} Ko"
+    )
+
+
+def check_adr02(bundle):
+    """ADR-02 : cleaner ADR actif (aucune page hors ligne bloquée).
+
+    Polarité « sain » : renvoie True quand le cleaner n'est pas bloqué, False
+    sinon. NA famille si la famille adr_pvs est absente.
+    """
+    rows, reason = adr_pvs_rows(bundle)
+    if reason:
+        return None, reason
+    hits = []
+    for row in rows:
+        if not row.get("is_accelerated_database_recovery_on"):
+            continue
+        skipped = sum(as_int(row.get(col)) or 0 for col in ADR_PVS_SKIPPED_COLUMNS)
+        pvs = offline_pvs_kb(row)
+        if skipped > ADR_PVS_SKIPPED_PAGES and (pvs or 0) > 0:
+            hits.append((row.get("database_name"), skipped, pvs))
+    if hits:
+        sample = "; ".join(
+            f"{name} skipped={skipped} pvs={pvs} Ko" for name, skipped, pvs in hits[:3]
+        )
+        return False, (
+            f"{len(hits)} base(s) ADR avec cleaner bloqué "
+            f"(> {ADR_PVS_SKIPPED_PAGES} pages hors ligne) : {sample}"
+        )
+    return True, (
+        f"{len(rows)} base(s) mesurée(s) ; aucun cleaner ADR bloqué "
+        f"(<= {ADR_PVS_SKIPPED_PAGES} pages hors ligne)"
+    )
+
+
+def check_adr03(bundle):
+    """ADR-03 : conflit CDC + ADR (les deux activés sur la même base).
+
+    Polarité « détection » (comme PERF/SEC) : renvoie True quand l'anti-pattern
+    est mesuré, False sinon. NA famille si ni catalogue ni adr_pvs.
+    """
+    files = json_files(bundle, "catalog_db_*.json")
+    if not files:
+        # Repli : le drapeau ADR vit aussi dans instance/adr_pvs.json.
+        rows, reason = adr_pvs_rows(bundle)
+        if reason:
+            return None, reason
+        return False, (
+            "aucun fichier catalog_db_*.json : conflit CDC+ADR non mesurable "
+            "sur les seules options de base"
+        )
+    hits = []
+    adr_seen = False
+    adr_field_seen = False
+    for path in files:
+        data, err = load_json(bundle, path.name)
+        if err:
+            continue
+        opts = db_options_of(data)
+        name = opts.get("name") or path.stem[len("catalog_db_"):]
+        if "is_accelerated_database_recovery_on" in opts:
+            adr_field_seen = True
+        if opts.get("is_accelerated_database_recovery_on"):
+            adr_seen = True
+            if opts.get("is_cdc_enabled"):
+                hits.append(name)
+    if not adr_field_seen:
+        # Ancien schéma : la colonne ADR n'est pas collectée → NA famille.
+        return None, "drapeau ADR absent des catalogues (bundle antérieur à L11.1)"
+    if hits:
+        return True, (
+            f"{len(hits)} base(s) avec CDC + ADR simultanés : "
+            + ", ".join(hits)
+            + f" / {len(files)} catalogue(s)"
+        )
+    return False, (
+        f"{len(files)} catalogue(s) ; aucune base avec CDC + ADR simultanés"
+        + ("" if adr_seen else " (aucune base ADR mesurée)")
+    )
+
+
+def check_adr04(bundle):
+    """ADR-04 : journal fragmenté — VLF > 100 ou VLF max > 512 Mo."""
+    entries, reason = vlf_entries(bundle)
+    if reason:
+        return None, reason
+    hits = []
+    for entry in entries:
+        count = as_int(entry.get("vlf_count"))
+        max_mb = as_float(entry.get("max_vlf_size_mb"))
+        if (count is not None and count > VLF_COUNT_MAX) or max_mb > VLF_SIZE_MB_MAX:
+            hits.append((entry.get("database_name"), count, max_mb))
+    if hits:
+        sample = "; ".join(
+            f"{name} vlf={count} max={max_mb:.0f} Mo" for name, count, max_mb in hits[:3]
+        )
+        return True, (
+            f"{len(hits)} base(s) avec journal fragmenté "
+            f"(VLF > {VLF_COUNT_MAX} ou max > {VLF_SIZE_MB_MAX} Mo) : {sample}"
+        )
+    return False, (
+        f"{len(entries)} base(s) mesurée(s) ; aucun journal fragmenté "
+        f"(VLF <= {VLF_COUNT_MAX} et max <= {VLF_SIZE_MB_MAX} Mo)"
+    )
+
+
 CHECKS = {
     "SEC-01": check_sec01,
     "SEC-02": check_sec02,
@@ -1136,6 +1347,10 @@ CHECKS = {
     "PLAN-04": check_plan04,
     "STAT-01": check_stat01,
     "STAT-02": check_stat02,
+    "ADR-01": check_adr01,
+    "ADR-02": check_adr02,
+    "ADR-03": check_adr03,
+    "ADR-04": check_adr04,
 }
 
 # Contrôles conditionnels : évalués seulement quand une availability group est
@@ -1148,6 +1363,11 @@ AG_CHECK_IDS = frozenset({"AG-01", "AG-02", "AG-03", "AG-04", "AG-05", "AG-06"})
 PLAN_STAT_IDS = frozenset({
     "PLAN-01", "PLAN-02", "PLAN-03", "PLAN-04", "STAT-01", "STAT-02",
 })
+
+# Contrôles de la famille ADR/PVS/VLF (L11.1) : absents sur SQL < 2019 (ADR,
+# DMV PVS) ou d'un bundle ancien sans la section vlf enrichie, ils sont NA
+# « famille » — même traitement que les plans/histogrammes.
+ADR_FAMILY_IDS = frozenset({"ADR-01", "ADR-02", "ADR-03", "ADR-04"})
 
 
 def read_expected(path):
@@ -1229,7 +1449,7 @@ def main(argv=None):
 
         found, detail = check(bundle)
         if found is None:
-            if check_id in PLAN_STAT_IDS:
+            if check_id in PLAN_STAT_IDS or check_id in ADR_FAMILY_IDS:
                 family_na += 1
                 if not args.quiet:
                     print(
@@ -1265,7 +1485,7 @@ def main(argv=None):
     if family_na:
         print(
             f"  {family_na} contrôle(s) en NA famille absente "
-            "(plans/histogrammes non collectés)"
+            "(plans/histogrammes/ADR-PVS non collectés)"
         )
     if failures:
         print()
