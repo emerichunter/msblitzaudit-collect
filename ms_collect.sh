@@ -469,7 +469,16 @@ else
     _sqlcmd "${SQL_DIR}/ms_plan_summary_dump.sql" "${_PREF}.raw" "$DB"
     _clean_json_file "${_PREF}.raw" > "$_PREF"
     rm -f "${_PREF}.raw"
-    _PREFSIZE="$(wc -c < "$_PREF" | tr -d ' ')"
+    # Taille mesurée AVANT toute suppression : un plan vide (`[]`) est une
+    # mesure, pas une erreur. `wc -c <` sur un fichier disparu ferait échouer
+    # l'affectation sous `set -e` et arrêterait la phase 3b (constaté sur
+    # l'image 2025 quand le cache de plans est évincé). Repli explicite.
+    _PREFSIZE="$(wc -c < "$_PREF" 2>/dev/null | tr -d ' ' || echo 0)"
+    [[ -n "$_PREFSIZE" ]] || _PREFSIZE=0
+    if [[ "$_PREFSIZE" -lt 2 ]]; then
+      printf '[]' > "$_PREF"
+      _PREFSIZE=2
+    fi
     _ok "plans ${DB} pré-collectés (${_PREFSIZE} octets)"
 
     if [[ "$WITH_PLAN_XML" -eq 1 ]]; then
