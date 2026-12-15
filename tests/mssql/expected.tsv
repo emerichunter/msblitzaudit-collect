@@ -72,3 +72,4 @@ PERF-13	performance	FAIL	Asymétrie des fichiers de données tempdb : nombre de 
 PERF-14	performance	FAIL	Version store tempdb réservé > 20 % des pages réservées (sys.dm_db_file_space_usage)
 PERF-15	performance	FAIL	UDF scalaire T-SQL non inlinable (is_inlineable=0 : exécution ligne-à-ligne garantie)
 PSPO-01	performance	FAIL	Variantes de plan PSPO mesurées (sys.query_store_query_variant : dispatcher de cardinalité)
+PERF-16	performance	NA	Gouvernance TempDB 2025 : depassements de plafond RG (colonnes 2025 absentes de SQL 2022)

@@ -1823,6 +1823,10 @@ AG_AUTO_PAGE_REPAIR_MAX = 0
 TEMPDB_SIZE_RATIO_MAX = 2.0
 TEMPDB_VERSION_STORE_SHARE_MAX = 0.20
 PSPO_VARIANTS_MAX = 0
+# PERF-16 (L11.8) : un groupe de charge approche son plafond TempDB ABSOLU
+# (group_max_tempdb_data_mb) dès que l'occupation courante OU le pic atteint 80 %
+# de ce plafond. Tout dépassement comptabilisé (> 0) déclenche à lui seul.
+RG_TEMPDB_LIMIT_APPROACH_RATIO = 0.80
 
 
 def connections_encryption_rows(bundle):
@@ -2170,6 +2174,83 @@ def check_pspo01(bundle):
     return False, "0 variante PSPO mesurée"
 
 
+def rg_tempdb_groups(bundle):
+    """Charge instance/rg_workload_groups_tempdb.json -> (lignes, raison_absence)."""
+    data, reason = measured_family(bundle, "instance/rg_workload_groups_tempdb.json")
+    if reason:
+        return None, reason
+    return rows_of(data), None
+
+
+def rg_tempdb_limit_bytes(row):
+    """Plafond TempDB ABSOLU d'un groupe en octets, ou None si aucun plafond absolu.
+
+    `group_max_tempdb_data_mb` est un plafond absolu. `group_max_tempdb_data_percent`
+    est un part de la taille de tempdb (plafond relatif) : sans la taille totale de
+    tempdb dans la mesure, il n'est pas convertissable ici. Un plafond à 0 (ou NULL)
+    signifie « pas de plafond ».
+    """
+    mb = as_int(row.get("group_max_tempdb_data_mb"))
+    if mb is not None and mb > 0:
+        return mb * 1024 * 1024
+    return None
+
+
+def check_perf16(bundle):
+    """PERF-16 : gouvernance TempDB des groupes de charge saine (SQL 2025).
+
+    Polarité « sain » comme les contrôles WAIT/MEM/ADR-01 : renvoie True quand
+    AUCUN groupe ne dépasse son seuil, False quand au moins un dépasse (le
+    moteur convertit False en FAIL). Un groupe est signalé quand, au choix :
+      * `total_tempdb_data_limit_violation_count > 0` (au moins un dépassement du
+        plafond TempDB du groupe depuis le dernier redémarrage) ;
+      * `tempdb_data_space_kb` (occupation courante) ou `peak_tempdb_data_space_kb`
+        (pic) atteint au moins 80 % d'un plafond ABSOLU (`group_max_tempdb_data_mb`).
+    Un plafond en POURCENTAGE (`group_max_tempdb_data_percent`) n'est pas converti
+    en octets (la taille totale de tempdb n'est pas collectée) : pour ces groupes
+    seuls les dépassements comptent.
+
+    NA famille si la famille rg_workload_groups_tempdb est absente ou déclarée
+    `_present:false` (SQL Server 2022 et antérieures : colonnes inexistantes).
+    """
+    rows, reason = rg_tempdb_groups(bundle)
+    if reason:
+        return None, reason
+    if not rows:
+        return False, "aucun groupe de charge mesuré (0 ligne)"
+    hits = []
+    with_limit = 0
+    for row in rows:
+        violations = as_int(row.get("total_tempdb_data_limit_violation_count"))
+        space_kb = as_int(row.get("tempdb_data_space_kb"))
+        peak_kb = as_int(row.get("peak_tempdb_data_space_kb"))
+        percent = as_int(row.get("group_max_tempdb_data_percent"))
+        limit_bytes = rg_tempdb_limit_bytes(row)
+        if limit_bytes or (percent is not None and percent > 0):
+            with_limit += 1
+        if violations is not None:
+            if violations > 0:
+                hits.append(
+                    f"{row.get('name')} : {violations} dépassement(s) du plafond TempDB"
+                )
+                continue
+        if limit_bytes:
+            worst = max(space_kb or 0, peak_kb or 0) * 1024
+            if worst >= limit_bytes * RG_TEMPDB_LIMIT_APPROACH_RATIO:
+                pct = worst * 100.0 / limit_bytes
+                hits.append(
+                    f"{row.get('name')} : {pct:.0f} % du plafond TempDB "
+                    f"({worst // (1024 * 1024)} Mo / {limit_bytes // (1024 * 1024)} Mo)"
+                )
+    if hits:
+        return False, f"{len(hits)} groupe(s) au-delà du seuil : " + " ; ".join(hits[:3])
+    return True, (
+        f"{len(rows)} groupe(s) de charge mesuré(s), {with_limit} avec plafond "
+        f"TempDB ; aucun dépassement ni usage >= "
+        f"{RG_TEMPDB_LIMIT_APPROACH_RATIO:.0%} du plafond absolu"
+    )
+
+
 CHECKS = {
     "SEC-01": check_sec01,
     "SEC-02": check_sec02,
@@ -2230,6 +2311,7 @@ CHECKS = {
     "PERF-14": check_perf14,
     "PERF-15": check_perf15,
     "PSPO-01": check_pspo01,
+    "PERF-16": check_perf16,
 }
 
 # Contrôles conditionnels : évalués seulement quand une availability group est
@@ -2277,6 +2359,12 @@ CS_XTP_FAMILY_IDS = frozenset({"CS-01", "CS-02", "XTP-01"})
 L11_4_FAMILY_IDS = frozenset({
     "TLS-01", "STAB-05", "PERF-13", "PERF-14", "PERF-15", "PSPO-01",
 })
+
+# Contrôles L11.8 — governance TempDB par groupe de charge (SQL Server 2025) :
+#   * PERF-16 : la famille rg_workload_groups_tempdb est collectée par sonde de
+#               colonnes ; absente (2022 et antérieures) ou déclarée
+#               `_present:false` → NA famille motivé, jamais un PASS silencieux.
+L11_8_FAMILY_IDS = frozenset({"PERF-16"})
 
 
 def read_expected(path):
@@ -2333,8 +2421,8 @@ def main(argv=None):
         print(f"  Expected: {args.expected}")
         print()
 
-    for check_id, _famille, status, description in controls:
-        if status == "NA":
+    for check_id, famille, status, description in controls:
+        if status == "NA" and check_id not in L11_8_FAMILY_IDS:
             skipped += 1
             if not args.quiet:
                 print(f"  SKIP  {check_id} : {description} — NA (non applicable)")
@@ -2360,7 +2448,7 @@ def main(argv=None):
         if found is None:
             if (check_id in PLAN_STAT_IDS or check_id in ADR_FAMILY_IDS
                     or check_id in REPL_FAMILY_IDS or check_id in CS_XTP_FAMILY_IDS
-                    or check_id in L11_4_FAMILY_IDS):
+                    or check_id in L11_4_FAMILY_IDS or check_id in L11_8_FAMILY_IDS):
                 family_na += 1
                 if not args.quiet:
                     print(

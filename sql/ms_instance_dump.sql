@@ -310,6 +310,66 @@ END
 GO
 
 -- ============================================================
+-- §8c : GOVERNANCE TEMPDB — Resource Governor (L11.8).
+--  SQL Server 2025 introduit des plafonds TempDB par groupe de charge :
+--    sys.resource_governor_workload_groups.group_max_tempdb_data_mb /
+--      group_max_tempdb_data_percent
+--    sys.dm_resource_governor_workload_groups.tempdb_data_space_kb /
+--      peak_tempdb_data_space_kb / total_tempdb_data_limit_violation_count
+--  Ces colonnes n'existent PAS avant 2025 : on sonde sys.all_columns et on
+--  n'émet chaque colonne que si elle est présente (substitution NULL sinon).
+--  Si AUCUNE colonne TempDB n'est visible (2022 et versions antérieures), on
+--  émet une famille `_present:false` motivée : le contrôle PERF-16 devient
+--  NA famille, jamais un PASS silencieux.
+--  ZERO-KNOWLEDGE : noms de groupes/pools, plafonds et compteurs uniquement.
+-- ============================================================
+DECLARE @wg_cols TABLE (name SYSNAME PRIMARY KEY);
+INSERT INTO @wg_cols (name)
+SELECT name FROM sys.all_columns
+WHERE object_id IN (
+        OBJECT_ID('sys.resource_governor_workload_groups'),
+        OBJECT_ID('sys.dm_resource_governor_workload_groups')
+      )
+  AND name IN (
+        'group_max_tempdb_data_mb',
+        'group_max_tempdb_data_percent',
+        'total_tempdb_data_limit_violation_count',
+        'tempdb_data_space_kb',
+        'peak_tempdb_data_space_kb'
+      );
+
+IF EXISTS (SELECT 1 FROM @wg_cols)
+BEGIN
+    DECLARE @wg_sql NVARCHAR(MAX) = N'
+SELECT ISNULL((
+    SELECT
+        wg.name,
+        wg.group_id,
+        wg.pool_id,
+        ' + CASE WHEN EXISTS (SELECT 1 FROM @wg_cols WHERE name = 'group_max_tempdb_data_mb')
+                 THEN N'wg.group_max_tempdb_data_mb' ELSE N'CAST(NULL AS BIGINT)' END + N' AS group_max_tempdb_data_mb,
+        ' + CASE WHEN EXISTS (SELECT 1 FROM @wg_cols WHERE name = 'group_max_tempdb_data_percent')
+                 THEN N'wg.group_max_tempdb_data_percent' ELSE N'CAST(NULL AS INT)' END + N' AS group_max_tempdb_data_percent,
+        ' + CASE WHEN EXISTS (SELECT 1 FROM @wg_cols WHERE name = 'tempdb_data_space_kb')
+                 THEN N'dwg.tempdb_data_space_kb' ELSE N'CAST(NULL AS BIGINT)' END + N' AS tempdb_data_space_kb,
+        ' + CASE WHEN EXISTS (SELECT 1 FROM @wg_cols WHERE name = 'peak_tempdb_data_space_kb')
+                 THEN N'dwg.peak_tempdb_data_space_kb' ELSE N'CAST(NULL AS BIGINT)' END + N' AS peak_tempdb_data_space_kb,
+        ' + CASE WHEN EXISTS (SELECT 1 FROM @wg_cols WHERE name = 'total_tempdb_data_limit_violation_count')
+                 THEN N'dwg.total_tempdb_data_limit_violation_count' ELSE N'CAST(NULL AS BIGINT)' END + N' AS total_tempdb_data_limit_violation_count
+    FROM sys.resource_governor_workload_groups wg
+    LEFT JOIN sys.dm_resource_governor_workload_groups dwg ON dwg.group_id = wg.group_id
+    ORDER BY wg.group_id
+    FOR JSON PATH, INCLUDE_NULL_VALUES
+), N''[]'') AS sections;';
+    EXEC sys.sp_executesql @wg_sql;
+END
+ELSE
+BEGIN
+    SELECT '{"_family":"rg_workload_groups_tempdb","_present":false,"_reason":"colonnes TempDB de gouvernance absentes de sys.resource_governor_workload_groups (SQL Server < 2025)"}' AS sections;
+END
+GO
+
+-- ============================================================
 -- §9 : TRACE FLAGS ACTIFS
 --  On exporte la liste des numéros, PAS de littéraux de configuration.
 -- ============================================================
