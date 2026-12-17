@@ -169,7 +169,7 @@ collector uses `STRING_AGG` (and `STRING_ESCAPE`), which are absent before
 | SQL Server 2017 (14.x) | Validated live | **Not yet replayed** (to replay) | Validated live |
 | SQL Server 2019 (15.x) | Validated live | **Not yet replayed** (to replay) | Validated live |
 | SQL Server 2022 (16.x) | Validated live | Validated live | Validated live |
-| SQL Server 2025 (17.x) | Validated live (17.0.5075.4) | Validated live (17.0.5075.4) | General collection only (single instance, no Always On replay) |
+| SQL Server 2025 (17.x) | Validated live (17.0.5075.4) | Validated live, `--with-plan-xml` inclus (17.0.5075.4) | Validated live (Always On 2 replicas, cluster_type NONE) |
 | SQL Server 2016 (13.x) | Not supported (`STRING_AGG` absent) | — | — |
 | Azure SQL Database / Managed Instance | In scope, not yet live-validated | In scope, not yet live-validated | — |
 
@@ -187,9 +187,19 @@ What is measured vs. announced:
   The two failures are measured environment limits, not regressions:
   `PERF-14` (tempdb version store at 0 % on an idle container) and `PLAN-04`
   (plan-cache eviction under the constrained test memory).
+- **SQL Server 2025, complements** : `--with-plan-xml` replayed end to end
+  (12 `plans_db_*.json`, 78 plans sanitised, sentinel absent, `SHA256SUMS` OK,
+  harness = engine `47/2/2` + 9 `NA` conditionnels) and Always On replayed with
+  two replicas (`cluster_type = NONE`): `AG-01`, `AG-02`, `AG-04`, `AG-06`,
+  `AG-07`, `AG-08`, `AG-09` render a real verdict (`AG-03`, `AG-05`, `AG-10`
+  conditional `NA`). Note the SQL Server 2025 image suffers from an
+  intermittent startup crash (mssql-docker#974, sqlpal/lsass, errno 11, fixed
+  upstream in CU12); the driver now fails fast on an exited container so the
+  retry is immediate, and the AG bootstrap casts concatenations to
+  `DATABASE_DEFAULT` (2025 collation conflict, Msg 451).
 - The **"plans and distribution" family** (`plan_summary_top30`,
   `stat_histograms`, `query_text_normalized`, `--with-plan-xml`) is validated
-  live on **2022 only**. The SQL is written to run on 2017+ (no 2019/2022-only
+  live on **2022 and 2025**. The SQL is written to run on 2017+ (no 2019/2022-only
   syntax; a session temp table plus a recursive CTE), but the 2017 and 2019
   containers have not been replayed yet — this is the complement to replay
   (heavy images, tight disk on the dev host).
